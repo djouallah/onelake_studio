@@ -39,7 +39,7 @@ const { modelFileName, modelAccountDir } = require('../core/models/fabric');
 const { LakehouseTree, TREE_FILTERS } = require('./tree');
 const { firstClicks } = require('../core/doubleclick');
 const { webviewRoot } = require('./webview');
-const { fmtBytes, sqlName, sqlNameOf, fileSqlName, areaOf, areaWriteError, sqlPart, modelSqlName, DFS_ORIGIN } = require('../core/names');
+const { fmtBytes, sqlName, sqlNameOf, fileSqlName, areaOf, areaWriteError, sqlPart, modelSqlName, DFS_ORIGIN, abfssUrl } = require('../core/names');
 const { NAME, placeOf, tabTitle } = require('../core/title');
 const bundleLoaded = upMs();
 
@@ -1213,6 +1213,17 @@ async function activateInner(context) {
       const name = n.table ? sqlNameOf(n, n) : isModel ? modelSqlName(n.workspace, n.model) : fileNameOf(n);
       await vscode.env.clipboard.writeText(name);
       vscode.window.setStatusBarMessage(`Copied ${name}`, 3000);
+    }),
+    // A table, file or folder as DuckDB, a notebook or dax_sql's CREATE SEMANTIC VIEW reads it from outside Studio:
+    // abfss://<workspace>@onelake.dfs.fabric.microsoft.com/<item>/<area>/<path>.
+    vscode.commands.registerCommand('onelakeStudio.copyAbfssPath', async n => {
+      if (!n || !(n.table || isFileNode(n))) return;
+      const rest = n.table ? `${n.item}/Tables/${n.schema ? `${n.schema}/` : ''}${n.table}`
+        : n.kind === 'dir' ? `${n.item}/${n.area || 'Files'}${n.dir ? `/${n.dir}` : ''}`
+        : String(n.path);
+      const url = abfssUrl(n.workspace, rest);
+      await vscode.env.clipboard.writeText(url);
+      vscode.window.setStatusBarMessage(`Copied ${url}`, 3000);
     }),
     // A file of the tree, as it is, or a semantic model's YAML: its local copy, read from Fabric first if there is
     // none yet. Saved where the save dialog says, and read after it, so a cancel reads nothing.

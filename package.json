@@ -219,6 +219,12 @@
         "icon": "$(copy)"
       },
       {
+        "command": "onelakeStudio.copyAbfssPath",
+        "title": "Copy ABFSS Path",
+        "category": "OneLake Studio",
+        "icon": "$(link)"
+      },
+      {
         "command": "onelakeStudio.openQuery",
         "title": "Open Query",
         "category": "OneLake Studio"
@@ -435,6 +441,11 @@
           "group": "inline@2"
         },
         {
+          "command": "onelakeStudio.copyAbfssPath",
+          "when": "view == onelakeStudio.explorer && viewItem =~ /^(table|file|modelFile|semanticViewFile|dir|dirReadOnly|semanticViewDir)$/",
+          "group": "inline@3"
+        },
+        {
           "command": "onelakeStudio.selectTop",
           "when": "view == onelakeStudio.explorer && viewItem == table",
           "group": "0_query@1"
@@ -460,9 +471,14 @@
           "group": "1_copy@1"
         },
         {
+          "command": "onelakeStudio.copyAbfssPath",
+          "when": "view == onelakeStudio.explorer && viewItem =~ /^(table|file|modelFile|semanticViewFile|dir|dirReadOnly|semanticViewDir)$/",
+          "group": "1_copy@2"
+        },
+        {
           "command": "onelakeStudio.copyColumns",
           "when": "view == onelakeStudio.explorer && viewItem == table",
-          "group": "1_copy@2"
+          "group": "1_copy@3"
         },
         {
           "command": "onelakeStudio.downloadFile",
@@ -650,6 +666,10 @@
 
         {
           "command": "onelakeStudio.copySqlName",
+          "when": "false"
+        },
+        {
+          "command": "onelakeStudio.copyAbfssPath",
           "when": "false"
         },
         {

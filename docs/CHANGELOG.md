@@ -1,5 +1,16 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- **Copy ABFSS Path.** A link icon beside Copy SQL Name, on tables, files and folders, semantic view YAMLs included,
+  copies the `abfss://` path that DuckDB, a notebook or `CREATE SEMANTIC VIEW … FROM` reads.
+
+### Changed
+
+- **dax-sql is pinned to its stable branch** (`aeb07ab`).
+
 ## 0.3.2
 
 ### Changed
