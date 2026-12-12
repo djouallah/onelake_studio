@@ -243,6 +243,15 @@ test("a model's stats are read once for its tables' snapshots, again when one mo
     snapshot = 2;
     assert.equal(await asked(), first);
     assert.equal(await asked(), again);
+
+    // Filtered dimension query pushes probed keys directly onto the fact scan via --show-sql.
+    const filtered = "SELECT AGG(\"Total Sales\") AS sales FROM shop.stats_model_semanticmodel WHERE dim_customer.Region = 'East'";
+    const r1 = await cli(["sql", filtered, "--show-sql", "--json"]);
+    assert.equal(r1.code, EXIT.OK, r1.stdout || r1.stderr);
+    const body1 = JSON.parse(r1.stdout);
+    assert.equal(Number(body1.rows[0][0]), 12.5);
+    assert.match(body1.data.sql, /WHERE\s*\([^)]*=\s*1\)/, "probed key pushed onto fact scan");
+    assert.doesNotMatch(body1.data.sql, /dim_customer/, "unused dimension join dropped after exact key probe");
   });
 });
 

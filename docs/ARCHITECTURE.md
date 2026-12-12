@@ -85,12 +85,19 @@ and joins at step 3.
 1. **Open the models it names.** `unopenedModels` finds each `<ws>.<model>_semanticmodel` not open yet.
    The host opens it from its local copy, reading it from Fabric the first time.
 2. **Compile.** `semantic.statement` has dax-sql rewrite a model query as plain SQL over the tables'
-   names. A statement that names no model passes through unchanged. Before that, `semantic.takeStats` runs
-   dax-sql's facts check (`factsCheck`: whether each relationship's keys all match, and which text columns end in
-   spaces, in one statement), once for each model the statement names. dax-sql writes the statement and reads its row
-   back; the engine runs it. The answers become the compiler's `facts` option. They hold for the DuckLake snapshot each
-   table was at (`lake.snapshots`, which reads the lake's metadata and nothing of OneLake), and are read again when
-   one of the model's tables is at another. A table the lake doesn't hold gets no answer: its keys are tested in the SQL.
+   names (and Explore uses `semantic.compileExplore`). A statement that names no model passes through unchanged, and
+   metadata statements (`SHOW SEMANTIC …`, `DESCRIBE`) skip data checks. For a model query:
+   - `lake.tableMeta` reads each table's DuckLake snapshot and live row count (`{ snap, rows }`) from the lake's
+     metadata catalog with no data scan or OneLake request. Row counts feed dax-sql's `tableRows` cardinality hints
+     (avoiding near-fact-grain CTE materialization and counterproductive pre-aggregation).
+   - `factsCheck` runs lazily only for the pinned tables touched by the query (checking orphans and trailing spaces in
+     one statement) and caches answers per table snapshot, calling `setFacts()` so dax-sql's compiled SQL cache and
+     padded-column state stay in sync. When a single table's snapshot moves, only facts touching that table (and cached
+     probes) are evicted.
+   - 2-stage dimension key probes (`views.rewrite` / `compileStatement` with `{ probes, maxKeys: 1000 }`) push
+     selective small-dimension filters onto the fact scan as `=` / `IN (...)` / `FALSE` or numeric/date `[min, max]`
+     ranges for DuckLake and Parquet file pruning. Probes touching pure fact tables, tables over 250,000 rows, or
+     unpinned tables are skipped; probe answers are cached per snapshot and cleared on `REFRESH SEMANTIC VIEW`.
 3. **Check.** `assertReads` in the host refuses more than one statement, and anything that isn't a read. A
    statement that isn't a read goes to [SQL writes](#sql-writes) instead.
    `checkedRead` then asks DuckDB's parser, in this window's own empty DuckDB, what the statement is, so that

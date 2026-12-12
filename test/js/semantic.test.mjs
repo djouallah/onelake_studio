@@ -316,3 +316,148 @@ test("CREATE and DROP SEMANTIC VIEW are refused as dax-sql's entries say, and RE
   // A REFRESH is not refused as one of those: of a model not open here, it says so.
   await assert.rejects(statement("REFRESH SEMANTIC VIEW onelake.ws.m_semanticmodel"), e => !/not made or dropped/.test(e.message));
 });
+
+test("Model's YAML highlights Ossie 0.3.0.dev0 nonportable_dialects entries just like dialects", async () => {
+  const { prettyModelText } = await import("../../page/explore/pretty.js");
+  const yaml = [
+    "metrics:",                              // 0
+    "  - name: ytd",                         // 1
+    "    expression:",                       // 2
+    "      nonportable_dialects:",           // 3
+    "        - dialect: DAX",                // 4  amber
+    "          expression: SUM('t'[x])",     // 5  amber
+    "        - dialect: OSSIE_SQL_2026",     // 6
+    "          expression: SUM(x)",          // 7
+  ].join("\n");
+  const html = prettyModelText(yaml, "yaml", { standard: STANDARD });
+  const amber = html.split("\n").map((l, i) => (l.startsWith('<span class="tk-ext">') ? i : -1)).filter(i => i >= 0);
+  assert.deepEqual(amber, [4, 5]);
+});
+
+test("lazy per-query factsCheck checks only touched tables, calls setFacts, and evicts per-table on snapshot move", async () => {
+  const { defineView, dropView, statement, setTableNamer } = await import("../../page/semantic.js");
+  setTableNamer(async list => list.map(x => `${x.workspaceName}.${x.itemName}.${x.schema}.${x.table}`));
+  const bim = JSON.stringify({ model: {
+    tables: [
+      { name: "fct", columns: [{ name: "cust_id", dataType: "int64" }, { name: "prod_id", dataType: "int64" }, { name: "amt", dataType: "double" }],
+        measures: [{ name: "Total", expression: "SUM(fct[amt])" }],
+        partitions: [{ mode: "directLake", source: { type: "entity", schemaName: "dbo", entityName: "fct", expressionSource: "lh" } }] },
+      { name: "dim_cust", columns: [{ name: "cust_id", dataType: "int64" }, { name: "Region", dataType: "string" }],
+        partitions: [{ mode: "directLake", source: { type: "entity", schemaName: "dbo", entityName: "dim_cust", expressionSource: "lh" } }] },
+      { name: "dim_prod", columns: [{ name: "prod_id", dataType: "int64" }, { name: "Category", dataType: "string" }],
+        partitions: [{ mode: "directLake", source: { type: "entity", schemaName: "dbo", entityName: "dim_prod", expressionSource: "lh" } }] },
+    ],
+    expressions: [{ name: "lh", kind: "m", expression: 'let Source = AzureStorage.DataLake("https://onelake.dfs.fabric.microsoft.com/11111111-1111-1111-1111-111111111111/22222222-2222-2222-2222-222222222222") in Source' }],
+    relationships: [
+      { name: "r_cust", fromTable: "fct", fromColumn: "cust_id", toTable: "dim_cust", toColumn: "cust_id" },
+      { name: "r_prod", fromTable: "fct", fromColumn: "prod_id", toTable: "dim_prod", toColumn: "prod_id" },
+    ],
+  } });
+  // Direct Lake expression by GUIDs -> namer uses workspace/item from GUIDs; build explicit SQL names.
+  setTableNamer(async list => list.map(x => `ws.lh.${x.schema}.${x.table}`));
+  await defineView("lazy_m", "lazy_m.bim", bim, "replace", bundle, "ws");
+  try {
+    const snaps = { "ws.lh.dbo.fct": { snap: 1, rows: 1_000_000 }, "ws.lh.dbo.dim_cust": { snap: 1, rows: 500 }, "ws.lh.dbo.dim_prod": { snap: 1, rows: 200 } };
+    const snapshots = async names => names.map(n => snaps[n] ?? null);
+    const ran = [];
+    const run = async sql => {
+      ran.push(sql);
+      // Answer every factsCheck boolean column as false (no orphans, no trailing spaces).
+      const cols = [...sql.matchAll(/AS\s+"([^"]+)"/g)].map(m => m[1]);
+      return { rows: [Object.fromEntries(cols.map(c => [c, false]))], fields: cols.map(name => ({ name })) };
+    };
+
+    // Metadata queries run zero factsChecks.
+    await statement("SHOW SEMANTIC METRICS IN ws.lazy_m_semanticmodel", bundle, { run, snapshots });
+    assert.equal(ran.length, 0, "SHOW SEMANTIC METRICS skips factsCheck");
+
+    // First query touches fct + dim_cust ONLY: dim_prod must not appear in factsCheck SQL.
+    const qCust = "SELECT dim_cust.Region, AGG(Total) FROM ws.lazy_m_semanticmodel GROUP BY ALL";
+    const s1 = await statement(qCust, bundle, { run, snapshots });
+    assert.equal(ran.length, 1);
+    assert.match(ran[0], /dim_cust/);
+    assert.doesNotMatch(ran[0], /dim_prod/, "untouched dim_prod is not scanned");
+    assert.doesNotMatch(s1.compiled, /IS NULL/i, "no-orphan fact eliminates blank-row scaffolding");
+
+    // Repeated query at same snapshot runs zero factsChecks.
+    await statement(qCust, bundle, { run, snapshots });
+    assert.equal(ran.length, 1);
+
+    // Moving only dim_prod's snapshot leaves fct + dim_cust facts valid, so qCust runs zero checks.
+    snaps["ws.lh.dbo.dim_prod"] = { snap: 2, rows: 200 };
+    await statement(qCust, bundle, { run, snapshots });
+    assert.equal(ran.length, 1, "unrelated table moving does not re-check fct+dim_cust");
+
+    // Moving dim_cust's snapshot re-checks fct+dim_cust once, and REFRESH resets everything.
+    snaps["ws.lh.dbo.dim_cust"] = { snap: 2, rows: 500 };
+    await statement(qCust, bundle, { run, snapshots });
+    assert.equal(ran.length, 2);
+    await statement("REFRESH SEMANTIC VIEW ws.lazy_m_semanticmodel", bundle, { run, snapshots });
+    await statement(qCust, bundle, { run, snapshots });
+    assert.equal(ran.length, 3);
+  } finally {
+    dropView(["onelake", "ws", "lazy_m_semanticmodel"]);
+  }
+});
+
+test("2-stage key probes push small dimension keys onto fact scans, skip huge/fact tables, and cache per snapshot", async () => {
+  const { defineView, dropView, statement, compileExplore, setTableNamer } = await import("../../page/semantic.js");
+  setTableNamer(async list => list.map(x => `ws.lh.${x.schema}.${x.table}`));
+  const bim = JSON.stringify({ model: {
+    tables: [
+      { name: "fct", columns: [{ name: "cust_id", dataType: "int64" }, { name: "amt", dataType: "double" }],
+        measures: [{ name: "Total", expression: "SUM(fct[amt])" }],
+        partitions: [{ mode: "directLake", source: { type: "entity", schemaName: "dbo", entityName: "fct", expressionSource: "lh" } }] },
+      { name: "dim_cust", columns: [{ name: "cust_id", dataType: "int64", isKey: true }, { name: "Region", dataType: "string" }],
+        partitions: [{ mode: "directLake", source: { type: "entity", schemaName: "dbo", entityName: "dim_cust", expressionSource: "lh" } }] },
+    ],
+    expressions: [{ name: "lh", kind: "m", expression: 'let Source = AzureStorage.DataLake("https://onelake.dfs.fabric.microsoft.com/11111111-1111-1111-1111-111111111111/22222222-2222-2222-2222-222222222222") in Source' }],
+    relationships: [{ name: "r_cust", fromTable: "fct", fromColumn: "cust_id", toTable: "dim_cust", toColumn: "cust_id", relyOnReferentialIntegrity: true }],
+  } });
+  await defineView("probe_m", "probe_m.bim", bim, "replace", bundle, "ws");
+  try {
+    const snaps = { "ws.lh.dbo.fct": { snap: 1, rows: 5_000_000 }, "ws.lh.dbo.dim_cust": { snap: 1, rows: 1_000 } };
+    const snapshots = async names => names.map(n => snaps[n] ?? null);
+    let probeRuns = 0;
+    let probeKeys = [10, 20];
+    const run = async sql => {
+      if (/FROM\s*\(.*\)\s*_p\s+LIMIT/i.test(sql)) {
+        probeRuns++;
+        return { rows: probeKeys.map(k => ({ k })), fields: [{ name: "k" }] };
+      }
+      const cols = [...sql.matchAll(/AS\s+"([^"]+)"/g)].map(m => m[1]);
+      return { rows: [Object.fromEntries(cols.map(c => [c, false]))], fields: cols.map(name => ({ name })) };
+    };
+
+    const q = "SELECT AGG(Total) FROM ws.probe_m_semanticmodel WHERE dim_cust.Region = 'East'";
+    const s1 = await statement(q, bundle, { run, snapshots });
+    const firstProbes = probeRuns;
+    assert.ok(firstProbes > 0, "dimension probe runs on first query");
+    assert.match(s1.compiled, /IN\s*\(\s*10\s*,\s*20\s*\)/i, "probed keys pushed directly onto fact scan");
+
+    // Repeated query uses cached probe without re-running it.
+    await statement(q, bundle, { run, snapshots });
+    assert.equal(probeRuns, firstProbes);
+
+    // Explore compiler shares the same probe cache and pruned SQL.
+    const ex = await compileExplore("ws.probe_m_semanticmodel", q, { run, snapshots });
+    assert.match(ex, /IN\s*\(\s*10\s*,\s*20\s*\)/i);
+    assert.equal(probeRuns, firstProbes);
+
+    // Empty probe result rewrites semi-join to FALSE; moving snapshot invalidates cache.
+    snaps["ws.lh.dbo.dim_cust"] = { snap: 2, rows: 1_000 };
+    probeKeys = [];
+    const sEmpty = await statement(q, bundle, { run, snapshots });
+    const afterEmpty = probeRuns;
+    assert.ok(afterEmpty > firstProbes, "moving snapshot invalidates probe cache");
+    assert.match(sEmpty.compiled, /\bFALSE\b/i, "empty key probe short-circuits fact scan");
+
+    // Dimension > 250k rows skips probing completely.
+    snaps["ws.lh.dbo.dim_cust"] = { snap: 3, rows: 300_000 };
+    const sLarge = await statement(q, bundle, { run, snapshots });
+    assert.equal(probeRuns, afterEmpty, "tables > 250k rows are never probed");
+    assert.doesNotMatch(sLarge.compiled, /\bFALSE\b/i);
+  } finally {
+    dropView(["onelake", "ws", "probe_m_semanticmodel"]);
+  }
+});

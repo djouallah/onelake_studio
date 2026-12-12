@@ -684,11 +684,14 @@ function createAgent({ onelake, engine, modelPath, appDir, vendorDir, daxSqlPin,
           const m = await semantic.defineView(v.name, v.path, v.text, 'replace', compiler, v.schema, v.lakehouse || null);
           defined.add(m.name.toLowerCase());
         }
-        // What the data says of each model it names, read once (semantic.takeStats), as in a tab.
+        // Lazy per-query factsCheck (touched tables only), tableRows hints, and 2-stage dimension key probes.
         const eng = await engine();
-        await semantic.takeStats(text, q => eng.agentQuery(q, { signal: opts.signal, used: false }),
-          names => (eng.tableSnapshots ? eng.tableSnapshots(names) : names.map(() => null)));
-        return semantic.statement(text, compiler);
+        const snapshots = names => (eng.tableMeta ? eng.tableMeta(names)
+          : eng.tableSnapshots ? eng.tableSnapshots(names) : names.map(() => null));
+        return semantic.statement(text, compiler, {
+          run: q => eng.agentQuery(q, { signal: opts.signal, used: false }),
+          snapshots,
+        });
       };
       // Several statements run in turn, in order, and the first that fails stops them. Each one before the last
       // says what it did as a note; the last one's answer is the answer.

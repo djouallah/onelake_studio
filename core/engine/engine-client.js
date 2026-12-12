@@ -695,6 +695,7 @@ function createRemote({ onGone = () => {}, ...cfg }) {
       lakeTables: () => ask({ lakeTables: true }),
       lakeLocal: () => ask({ lakeLocal: true }),
       lakeSnapshots: names => ask({ lakeSnapshots: names }),
+      lakeTableMeta: names => ask({ lakeTableMeta: names }),
       lakeStats: () => ask({ lakeStats: true }),
       lakeFetch: name => ask({ lakeFetch: name }),
       lakeStop: name => ask({ lakeStop: name }),

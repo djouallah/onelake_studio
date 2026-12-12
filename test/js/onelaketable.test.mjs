@@ -15,7 +15,7 @@ const skip = !FIXTURES && "LAKE_FIXTURES is not set: the lake is tested by its o
 if (skip && process.env.NO_SKIP) throw new Error(skip);
 const require = createRequire(import.meta.url);
 const H = skip ? null : await import("./lake-helpers.mjs");
-const { readDelta, syncTable, snapshotsOf, META } = require("../../core/lake/onelaketable.js");
+const { readDelta, syncTable, snapshotsOf, tableMetaOf, META } = require("../../core/lake/onelaketable.js");
 const { createTableService, openedSince } = require("../../core/lake/tableservice.js");
 const MAKE = new URL("../fixtures/lake/make_tables.py", import.meta.url).pathname.replace(/^\/([A-Za-z]:)/, "$1");
 const fwd = p => p.replace(/\\/g, "/");
@@ -176,11 +176,14 @@ test("a table followed commit by commit stays equal to delta_scan, time travel i
       if (before && step !== 4) assert.equal(on.commitsRead, on.version - before.state.version);
       assert.deepEqual(shape(on), shape(state), `after ${steps[step]}`);
       await syncTable(lake.c, "churn_on", on, { dvDir: lake.dvDir });
-      // Another table's sync moves only that table's snapshot.
+      // Another table's sync moves only that table's snapshot, and tableMetaOf carries live row counts too.
       const both = await snapshotsOf(lake.c, ["churn", "churn_on", "no_such_table"]);
       assert.deepEqual(Object.keys(both).sort(), ["churn", "churn_on"]);
       assert.equal(both.churn, churnAt, `after ${steps[step]}: churn_on's sync leaves churn where it was`);
       assert.ok(both.churn_on > churnAt);
+      const meta = await tableMetaOf(lake.c, ["churn", "no_such_table"]);
+      const [liveCount] = await H.rowsOf(lake.c, "SELECT count(*)::BIGINT AS n FROM lake.churn");
+      assert.deepEqual(meta, { churn: { snap: churnAt, rows: Number(liveCount.n) } });
       const sameOn = await H.sameRows(lake.c, "lake.churn_on", `delta_scan(${H.q(root)})`, names);
       assert.deepEqual([sameOn.onlyInFirst, sameOn.onlyInSecond], [0, 0], `synced on, after ${steps[step]}: ${JSON.stringify(sameOn)}`);
       before = { state: on, rows: sameOn.rows };

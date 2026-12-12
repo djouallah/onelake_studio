@@ -85,6 +85,28 @@ if (await readFile(STAMP, "utf8").catch(() => "") === want) {
 console.log(`vendoring webview libraries into ${OUT} ...`);
 await rm(OUT, { recursive: true, force: true });
 
+// Lists files of a package to vendor: uses pinned manifest URLs for already-recorded `gh/` pins
+// (immune to jsDelivr's 50 MB listing limit and GitHub API rate limits), otherwise jsDelivr's
+// listing API with GitHub's git-trees API as fallback for large `gh/` repositories.
+async function listPackage(src, include) {
+  const gh = /^gh\/([^/]+\/[^/@]+)@([^/]+)$/.exec(src);
+  if (gh && !process.env.RECORD_DOWNLOAD_HASHES) {
+    const prefix = `${JSDELIVR}/${src}`;
+    const pinned = pins.urls(`${prefix}/`).map(u => u.slice(prefix.length)).filter(n => include.test(n));
+    if (pinned.length) return pinned;
+  }
+  try {
+    const listing = JSON.parse((await fetchRetry(`https://data.jsdelivr.com/v1/packages/${src}?structure=flat`)).toString("utf8"));
+    return (listing.files || []).map(f => f.name).filter(n => include.test(n));
+  } catch (e) {
+    if (!gh) throw e;
+    const token = process.env.GITHUB_TOKEN || process.env.GH_TOKEN;
+    const headers = { "User-Agent": "onelake-studio", Accept: "application/vnd.github+json", ...(token ? { Authorization: `Bearer ${token}` } : {}) };
+    const tree = JSON.parse((await fetchRetry(`https://api.github.com/repos/${gh[1]}/git/trees/${gh[2]}?recursive=1`, { headers })).toString("utf8"));
+    return (tree.tree || []).filter(f => f.type === "blob").map(f => `/${f.path}`).filter(n => include.test(n));
+  }
+}
+
 // The panel's tree first, then the web app's: the counts below are each's own.
 await Promise.all([
   ...VENDOR.esm.map(pkg => esmClosure(`/npm/${pkg}/+esm`)),
@@ -94,8 +116,7 @@ await Promise.all([
     // under npm/<pkg>, which is where the page and the command line look for it.
     const src = from || `npm/${pkg}`;
     // Only which files there are, each of them held to its hash below.
-    const listing = JSON.parse((await fetchRetry(`https://data.jsdelivr.com/v1/packages/${src}?structure=flat`)).toString("utf8"));
-    const names = (listing.files || []).map(f => f.name).filter(n => include.test(n));
+    const names = await listPackage(src, include);
     if (!names.length) throw new Error(`${src}: the listing has none of the files to vendor`);
     await Promise.all(names.map(async n => save(`npm/${pkg}${n}`, await get(`${JSDELIVR}/${src}${n}`))));
   }),

@@ -86,6 +86,13 @@ test("a model's tables' DuckLake snapshots: asked of the engine by SQL name, non
   assert.deepEqual(await createHostMethods({ onelake: {}, engine })["lake.snapshots"]({ names: ["w.lh.dbo.a", 3] }), [7, 8]);
   assert.deepEqual(asked, ["w.lh.dbo.a", "3"]);
   assert.deepEqual(await createHostMethods({ onelake: {}, engine: {} })["lake.snapshots"]({ names: ["w.lh.dbo.a"] }), [null]);
+
+  // lake.tableMeta returns { snap, rows } when tableMeta exists, falling back to tableSnapshots or null.
+  const metaEngine = { tableMeta: async names => names.map((_, i) => ({ snap: i + 1, rows: (i + 1) * 100 })) };
+  assert.deepEqual(await createHostMethods({ onelake: {}, engine: metaEngine })["lake.tableMeta"]({ names: ["w.lh.dbo.a", "w.lh.dbo.b"] }),
+    [{ snap: 1, rows: 100 }, { snap: 2, rows: 200 }]);
+  assert.deepEqual(await createHostMethods({ onelake: {}, engine })["lake.tableMeta"]({ names: ["w.lh.dbo.a"] }), [{ snap: 7, rows: null }]);
+  assert.deepEqual(await createHostMethods({ onelake: {}, engine: {} })["lake.tableMeta"]({ names: ["w.lh.dbo.a"] }), [null]);
 });
 
 test("Keep offline: a page names a model and on or off, and nothing else", async () => {

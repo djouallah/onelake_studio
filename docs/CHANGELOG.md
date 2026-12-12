@@ -1,5 +1,22 @@
 # Changelog
 
+## 0.3.4
+
+### Changed
+
+- **dax-sql updated to latest `stable` (`cc308f5`) with engine optimizations learned from `dax-sql-duckdb`:**
+  - Faster compilation and better DuckDB 2.0 codegen (production Substrait check gated off, leaner CTE materialization
+    and scalar inlining, Ossie `0.3.0.dev0` `nonportable_dialects` and window expressions).
+  - **Zero-scan `tableRows` hints:** DuckLake's `ducklake_table_stats` feeds live row counts alongside snapshots
+    (`lake.tableMeta`), letting dax-sql skip counterproductive fact pre-aggregation and near-fact-grain CTEs.
+  - **Lazy per-query `factsCheck` and `setFacts()` invalidation:** orphan and trailing-space checks now run only for
+    tables touched by the current query (skipping metadata statements like `DESCRIBE` / `SHOW SEMANTIC …`), evict only
+    the moved table's facts when a snapshot advances, and call `setFacts()` so dax-sql's SQL cache and trailing-space
+    scans refresh in place.
+  - **2-stage dimension key probes:** selective filters on small pinned dimension tables (`<= 250k` rows, never pure
+    fact tables) are probed once per snapshot and pushed onto fact scans as `=` / `IN (...)` / `FALSE` or numeric/date
+    `[min, max]` ranges for DuckLake and Parquet pruning across SQL tabs, Explore/Pivot, and the CLI.
+
 ## 0.3.3
 
 ### Added

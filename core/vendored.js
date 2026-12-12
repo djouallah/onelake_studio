@@ -16,12 +16,12 @@ const PINS = {
   // The world's outline a map tile draws over: ECharts 4's map/json/world.json, a plain GeoJSON
   // (ECharts 5 ships no maps). Only that file of the package.
   worldMap: 'echarts@4.9.0',
-  // The DAX-to-SQL compiler behind semantic models (semantic.js). Its main branch at a commit until the
+  // The DAX-to-SQL compiler behind semantic models (semantic.js). Its stable branch at a commit until the
   // release that carries it (DAX_SQL_FROM); then npm's dax-sql@<version> again, with DAX_SQL_FROM gone.
-  daxSql: 'dax-sql@aeb07ab',
+  daxSql: 'dax-sql@cc308f5',
 };
 // Where a pin that is no npm release is fetched from: jsDelivr's GitHub route, at that commit.
-const DAX_SQL_FROM = 'gh/djouallah/dax-sql@aeb07ab6aa16de4f613877d0f4b89cdf9b7e5ac5';
+const DAX_SQL_FROM = 'gh/djouallah/dax-sql@cc308f5a34e589baa679893afd643916ab36f6ce';
 
 // What vendor.mjs fetches for each pin.
 const VENDOR = {

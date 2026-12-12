@@ -26,6 +26,10 @@ export function createPins({ file = MANIFEST, record = !!process.env.RECORD_DOWN
   const added = {};
 
   return {
+    // Known pinned URLs with `prefix` (used when an upstream listing API is unavailable for a repo).
+    urls(prefix) {
+      return known ? Object.keys(known).filter(u => u.startsWith(prefix)) : [];
+    },
     // `bytes` as they arrived from `url`, or a reason the build stops.
     check(url, bytes) {
       const hash = createHash("sha256").update(bytes).digest("hex");

@@ -65,6 +65,116 @@ export function compilerBundle(c, t, o, m, d, y) {
   };
 }
 
+// 2-stage key probe and cardinality thresholds (matching dax-sql-duckdb).
+const PROBE_MAX_KEYS = 1000;
+const PROBE_MAX_TABLE_ROWS = 250_000;
+const PROBE_MAX_RANGE_ROWS = 1_000_000;
+const PROBE_CACHE_LIMIT = 2000;
+const RANGE_PROBE_TYPES = new Set(["int", "double", "decimal", "date", "datetime"]);
+
+const makeState = () => ({
+  facts: { orphans: {}, trailingSpaces: {} },
+  // Fact key -> lower-cased model table names it depends on (for targeted per-table invalidation).
+  factDeps: { orphans: {}, trailingSpaces: {} },
+  // Per-table DuckLake snapshot (number | null) and approximate live row count (number | null).
+  at: new Map(),
+  rows: new Map(),
+  // Tables checked for trailingSpaces and table pairs checked for orphans at their current snapshots.
+  checkedTables: new Set(),
+  checkedPairs: new Set(),
+  // Cached 2-stage key probe answers: probe key -> Array | { min, max, hasNull, count } | { skip: true }.
+  probes: new Map(),
+});
+
+const pairKey = (a, b) => (a < b ? `${a}\u0000${b}` : `${b}\u0000${a}`);
+
+// Pure fact tables (on the many side of a relationship and not on the one side of any relationship):
+// key probes touching a pure fact table are skipped so probing never scans large fact tables.
+function pureFactTables(model) {
+  const ones = new Set(), manys = new Set();
+  for (const t of model.tables.values()) {
+    for (const { one, many } of model.oneSides(t)) {
+      ones.add(one.table);
+      manys.add(many.table);
+    }
+  }
+  const out = new Set();
+  for (const t of manys) {
+    if (ones.has(t) || t.calc || t.calcGroup) continue;
+    out.add(lc(t.name));
+  }
+  return out;
+}
+
+// Clear dax-sql's compiled SQL cache and rebuild padded-scan metadata from our live callbacks
+// without rebuilding Model.
+function syncCompilers(rec) {
+  const empty = { trailingSpaces: {} };
+  if (rec.compiler?.setFacts) rec.compiler.setFacts(empty);
+  if (rec.exploreCompiler?.setFacts) rec.exploreCompiler.setFacts(empty);
+}
+
+// Parse either tableMeta ({ snap, rows } | null) or legacy tableSnapshots (number | null).
+function parseMeta(v) {
+  if (v == null) return { snap: null, rows: null };
+  if (typeof v === "object") {
+    const snap = v.snap == null ? null : Number(v.snap);
+    const rows = v.rows != null && Number.isFinite(Number(v.rows)) && Number(v.rows) >= 0 ? Number(v.rows) : null;
+    return { snap: Number.isFinite(snap) ? snap : null, rows };
+  }
+  const snap = Number(v);
+  return { snap: Number.isFinite(snap) ? snap : null, rows: null };
+}
+
+// Whether `sqlLower` mentions a physical SQL table identifier `identLower` at identifier boundaries.
+const IDENT_CH = /[A-Za-z0-9_$\u00C0-\uFFFF]/;
+function sqlMentionsIdent(sqlLower, identLower) {
+  if (!identLower) return false;
+  const startsWord = IDENT_CH.test(identLower[0]);
+  const endsWord = IDENT_CH.test(identLower[identLower.length - 1]);
+  for (let at = sqlLower.indexOf(identLower); at >= 0; at = sqlLower.indexOf(identLower, at + 1)) {
+    const before = at > 0 ? sqlLower[at - 1] : "";
+    const after = at + identLower.length < sqlLower.length ? sqlLower[at + identLower.length] : "";
+    if (startsWord && (IDENT_CH.test(before) || before === ".")) continue;
+    if (endsWord && (IDENT_CH.test(after) || after === ".")) continue;
+    if (!startsWord && before === '"') continue;
+    if (!endsWord && (after === '"' || after === ".")) continue;
+    return true;
+  }
+  return false;
+}
+
+// Which model tables (`tables`: Map<lcTableName, sqlIdent>) appear in a compiled SQL string.
+function tablesInSql(sql, tables) {
+  const out = new Set();
+  const low = lc(sql);
+  for (const [table, ident] of tables) {
+    if (sqlMentionsIdent(low, lc(ident))) out.add(table);
+  }
+  return out;
+}
+
+// Normalize a probe value returned over JSON/IPC into the JS type dax-sql's probes.js expects.
+function normalizeProbeValue(v, type) {
+  if (v === null || v === undefined) return null;
+  if (type === "int") {
+    if (typeof v === "bigint") return v;
+    if (typeof v === "number") return Number.isInteger(v) && Number.isSafeInteger(v) ? v : null;
+    if (typeof v === "string" && /^-?\d+$/.test(v.trim())) {
+      const n = Number(v);
+      return Number.isSafeInteger(n) ? n : BigInt(v.trim());
+    }
+    return null;
+  }
+  if (type === "double" || type === "decimal") {
+    const n = typeof v === "number" ? v : Number(v);
+    return Number.isFinite(n) ? n : null;
+  }
+  if (type === "bool") return typeof v === "boolean" ? v : Boolean(v);
+  if (type === "date" || type === "datetime") return v instanceof Date ? v.toISOString() : String(v);
+  return String(v);
+}
+
 // The views (dax-sql's registry) and, per view, its Direct Lake tables.
 let mods = null, views = null;
 // The host hands its modules in before it reads a model (the readers below need them); ready() too.
@@ -74,7 +184,7 @@ const need = () => {
   return mods;
 };
 const lakes = new Map();   // lower-cased view name -> directLakeTables()
-// What the data says of each view's model (takeStats), by its lower-cased fullName: { s, compiler, sig, tables }.
+// What the data says of each view's model (takeStats / probes), by its lower-cased fullName.
 const stats = new Map();
 async function ready(modules) {
   if (!views) {
@@ -283,23 +393,34 @@ export async function defineView(name, path, text, mode = "replace", modules = n
   };
   // The items its tables are read from, by their SQL names — a model may read several.
   const where = [...new Set([...lake.values()].map(l => itemOfIdent(l.ident)))];
-  // What the data says of the model (takeStats), empty until it is read: a key not answered yet is
+  // What the data says of the model (takeStats / probes), empty until it is read: a key not answered yet is
   // tested in the SQL, as with no stats. Defined again from the same file and tables (the command line
   // defines every kept view for each statement), the model keeps it: it holds while its tables' snapshots do.
   const sig = JSON.stringify([path, text, [...lake.values()].map(l => l.ident)]);
   const was = stats.get(lc([schema, viewName(name)].map(sqlPart).join(".")));
-  const s = was && was.sig === sig ? was.s : { facts: { orphans: {}, trailingSpaces: {} }, at: null };
-  // dax-sql's facts option, read live: freshStats fills these objects in place as the data answers.
-  const known = { facts: s.facts };
+  const s = was && was.sig === sig ? was.s : makeState();
+  // Live callbacks read from `s`: freshStats updates `s` and calls setFacts({ trailingSpaces: {} })
+  // on both compilers to clear dax-sql's compiled SQL cache and rebuild padded-scan metadata in place.
+  const known = {
+    orphans: r => (Object.hasOwn(s.facts.orphans, r.key) ? s.facts.orphans[r.key] : undefined),
+    trailingSpaces: c => s.facts.trailingSpaces[c.key] === true,
+    tableRows: t => s.rows.get(lc(t.name)),
+  };
   const at = { path, mode, db: MODEL_DB, schema, tableSource, tablesFrom: where.join(", ") || null, ...known };
-  const done = views.define(viewName(name), tmslToModel(bim), at);
+  const model = tmslToModel(bim);
+  const done = views.define(viewName(name), model, at);
   const v = views.get(modelKey(schema, name));
+  // Explore's (explore/query.js): its rows go straight to the page, cast as EXPLORE_CASTS says.
+  const exploreCompiler = createCompiler(model, { tableSource, castOutput: EXPLORE_CASTS, ...known });
   if (done === "created") {
     lakes.set(lc(v.sqlName), lake);
-    stats.set(lc(fullName(v)), { s, compiler: v.compiler, sig, tables: new Map([...lake].map(([table, l]) => [table, l.ident])), pending: null });
+    const tableNames = new Map((bim?.model?.tables ?? []).map(t => [lc(t.name), t.name]));
+    stats.set(lc(fullName(v)), {
+      s, compiler: v.compiler, exploreCompiler, sig,
+      tables: new Map([...lake].map(([table, l]) => [table, l.ident])),
+      tableNames, factTables: pureFactTables(v.compiler.model), pending: null,
+    });
   }
-  // Explore's (explore/query.js): its rows go straight to the page, cast as EXPLORE_CASTS says.
-  const exploreCompiler = createCompiler(tmslToModel(bim), { tableSource, castOutput: EXPLORE_CASTS, ...known });
   return { name: fullName(v), view: modelOf(v.name), schema, file: basename(path), sample: sampleQuery(v),
            directLake: lake.size, bim, exploreCompiler, done, skipped: bim.skipped ?? [],
            lakeTables: Object.fromEntries([...lake].map(([table, l]) => [table, l.ident])) };
@@ -462,13 +583,13 @@ export async function unopenedModels(sql, modules = null) {
 }
 
 // What the data says of the models a statement names: which relationships' many side holds a key
-// its one side lacks (dax-sql's orphans), and which text columns end in spaces (trailingSpaces). With
-// them a relationship whose keys all match has no blank-row test, and a padded column reads trimmed, as
-// Power BI loads it. They are facts of the rows at the DuckLake snapshots they were read at, so they
-// are read again when one of the model's tables is at another snapshot. `run` runs SQL on the engine
-// ({ rows: [{ name: value }] }); `snapshots(names)` is each table's snapshot by its SQL name, null for
-// one the lake doesn't hold, whose keys stay tested in the SQL. A check that fails leaves its keys
-// tested in the SQL, as before.
+// its one side lacks (dax-sql's orphans), which text columns end in spaces (trailingSpaces), and
+// each table's approximate row count (dax-sql's tableRows hint). With them a relationship whose keys
+// all match has no blank-row test, a padded column reads trimmed, and near-fact-grain CTEs/pre-aggs
+// are avoided. Facts are checked lazily for the tables touched by a query (or all model tables when
+// `touched` is omitted) and cached per table snapshot; moving a table's snapshot evicts only facts
+// touching that table plus cached key probes. `snapshots(names)` returns either `{ snap, rows } | null`
+// (lake.tableMeta) or legacy `snap | null` (lake.snapshots).
 export async function takeStats(sql, run, snapshots) {
   const s = String(sql);
   if (!views || !lc(s).includes(SUFFIX)) return;
@@ -482,43 +603,241 @@ export async function takeStats(sql, run, snapshots) {
 }
 
 // The same, of one view by its name (defineView's `name`). One look at a time for a model: a second
-// query waits for the first's.
-export function takeStatsOf(name, run, snapshots) {
+// query waits for the first's. `touched` (optional Set<lcTableName>): check only those tables.
+export function takeStatsOf(name, run, snapshots, touched = null) {
   const rec = stats.get(lc(name));
-  if (!rec) return Promise.resolve();
-  rec.pending = (rec.pending || Promise.resolve())
-    .then(() => freshStats(rec, run, snapshots))
-    .catch(e => console.warn(`[stats] ${name}: ${e.message}`));
-  return rec.pending;
+  if (!rec) return Promise.resolve({ changed: false, now: new Map() });
+  const next = (rec.pending || Promise.resolve())
+    .then(() => freshStats(rec, run, snapshots, touched))
+    .catch(e => { console.warn(`[stats] ${name}: ${e.message}`); return { changed: false, now: new Map() }; });
+  rec.pending = next.then(() => {});
+  return next;
 }
 
-async function freshStats({ s, compiler, tables }, run, snapshots) {
+// Evict cached facts and probe results touching any table in `moved`.
+function evictTables(s, moved) {
+  if (!moved.size) return false;
+  let removed = false;
+  for (const t of moved) {
+    s.checkedTables.delete(t);
+    for (const pk of [...s.checkedPairs]) {
+      const [a, b] = pk.split("\u0000");
+      if (a === t || b === t) s.checkedPairs.delete(pk);
+    }
+  }
+  for (const kind of ["orphans", "trailingSpaces"]) {
+    for (const [k, deps] of Object.entries(s.factDeps[kind])) {
+      if (deps.some(d => moved.has(d))) {
+        delete s.facts[kind][k];
+        delete s.factDeps[kind][k];
+        removed = true;
+      }
+    }
+  }
+  if (s.probes.size) { s.probes.clear(); removed = true; }
+  return removed;
+}
+
+async function readModelMeta(rec, snapshots) {
+  const names = [...rec.tables.keys()];
+  if (!names.length || !snapshots) return new Map();
+  const list = await snapshots(names.map(t => rec.tables.get(t)));
+  return new Map(names.map((t, i) => [t, parseMeta(list?.[i])]));
+}
+
+async function freshStats(rec, run, snapshots, touched = null) {
+  const { s, compiler, tables, tableNames } = rec;
   const names = [...tables.keys()];
-  const at = async () => {
-    const list = await snapshots(names.map(t => tables.get(t)));
-    return new Map(names.map((t, i) => [t, list?.[i] ?? null]));
-  };
-  const now = await at();
-  if (s.at && names.every(t => s.at.get(t) === now.get(t))) return;
-  // The compilers read these very objects (dax-sql's facts option): emptied and filled in place, never replaced.
-  const { orphans, trailingSpaces } = s.facts;
-  for (const k of Object.keys(orphans)) delete orphans[k];
-  for (const k of Object.keys(trailingSpaces)) delete trailingSpaces[k];
-  s.at = null;
-  // dax-sql writes the one statement of both checks and reads its row back; the engine runs it.
-  // Only the facts that read nothing but tables the lake holds at a snapshot: no other answer could be kept.
-  const check = compiler.factsCheck({ tables: names.filter(t => now.get(t) != null) });
-  const got = check.sql ? check.read((await run(check.sql)).rows[0] || {}) : { orphans: {}, trailingSpaces: {} };
-  // A table the answers hold for: in the lake, at the snapshot it was at before the check (or the first,
-  // when the check is what brought it here), so its rows didn't move under it.
-  const after = await at();
-  const pinned = table => {
-    const a = after.get(lc(table)), b = now.get(lc(table));
-    return a != null && (b == null || a === b);
-  };
-  for (const [k, v] of Object.entries(got.orphans)) if (check.tables.orphans[k].every(pinned)) orphans[k] = v;
-  for (const k of Object.keys(got.trailingSpaces)) if (check.tables.trailingSpaces[k].every(pinned)) trailingSpaces[k] = true;
-  s.at = after;
+  const now = await readModelMeta(rec, snapshots);
+
+  // Sync per-table snapshots and tableRows hints, evicting facts for any table whose snapshot moved.
+  let changed = false;
+  const moved = new Set();
+  for (const t of names) {
+    const cur = now.get(t) || { snap: null, rows: null };
+    if (s.at.has(t) && s.at.get(t) !== cur.snap) moved.add(t);
+    s.at.set(t, cur.snap);
+    if (cur.rows != null) {
+      if (s.rows.get(t) !== cur.rows) { s.rows.set(t, cur.rows); changed = true; }
+    } else if (s.rows.has(t)) {
+      s.rows.delete(t);
+      changed = true;
+    }
+  }
+  if (evictTables(s, moved)) changed = true;
+  if (changed) syncCompilers(rec);
+
+  // Determine which pinned tables still need facts checked for this query.
+  const wanted = touched ? names.filter(t => touched.has(t)) : names;
+  const pinnedWanted = wanted.filter(t => now.get(t)?.snap != null);
+  if (!pinnedWanted.length) return { changed, now };
+
+  let needsCheck = false;
+  for (const t of pinnedWanted) if (!s.checkedTables.has(t)) { needsCheck = true; break; }
+  if (!needsCheck) {
+    for (let i = 0; i < pinnedWanted.length && !needsCheck; i++) {
+      for (let j = i + 1; j < pinnedWanted.length; j++) {
+        if (!s.checkedPairs.has(pairKey(pinnedWanted[i], pinnedWanted[j]))) { needsCheck = true; break; }
+      }
+    }
+  }
+  if (!needsCheck || !run) return { changed, now };
+
+  // Ask dax-sql which facts apply to the pinned touched tables, then query only the unchecked ones.
+  const modelTables = pinnedWanted.map(t => tableNames.get(t) || t);
+  const scope = compiler.factsCheck({ tables: modelTables });
+  const unchecked = [
+    ...Object.keys(scope.tables.orphans).filter(k => !Object.hasOwn(s.facts.orphans, k)),
+    ...Object.keys(scope.tables.trailingSpaces).filter(k => !Object.hasOwn(s.facts.trailingSpaces, k)),
+  ];
+  let ran = false;
+  if (unchecked.length) {
+    const check = unchecked.length === Object.keys(scope.tables.orphans).length + Object.keys(scope.tables.trailingSpaces).length
+      ? scope
+      : compiler.factsCheck({ tables: modelTables, only: unchecked });
+    if (check.sql) {
+      const got = check.read((await run(check.sql)).rows[0] || {});
+      const after = await readModelMeta(rec, snapshots);
+      const stillPinned = table => {
+        const a = after.get(lc(table))?.snap, b = now.get(lc(table))?.snap;
+        return a != null && (b == null || a === b);
+      };
+      for (const [k, v] of Object.entries(got.orphans)) {
+        const deps = check.tables.orphans[k].map(lc);
+        if (deps.every(stillPinned)) {
+          s.facts.orphans[k] = v;
+          s.factDeps.orphans[k] = deps;
+          ran = true;
+        }
+      }
+      for (const [k, v] of Object.entries(got.trailingSpaces)) {
+        const deps = check.tables.trailingSpaces[k].map(lc);
+        if (deps.every(stillPinned)) {
+          s.facts.trailingSpaces[k] = v;
+          s.factDeps.trailingSpaces[k] = deps;
+          ran = true;
+        }
+      }
+      for (const t of names) {
+        const cur = after.get(t) || { snap: null, rows: null };
+        s.at.set(t, cur.snap);
+        if (cur.rows != null) s.rows.set(t, cur.rows);
+      }
+      for (const t of pinnedWanted) if (stillPinned(t)) s.checkedTables.add(t);
+      for (let i = 0; i < pinnedWanted.length; i++) {
+        if (!stillPinned(pinnedWanted[i])) continue;
+        for (let j = i + 1; j < pinnedWanted.length; j++) {
+          if (stillPinned(pinnedWanted[j])) s.checkedPairs.add(pairKey(pinnedWanted[i], pinnedWanted[j]));
+        }
+      }
+      if (ran) { syncCompilers(rec); changed = true; }
+      return { changed, now: after };
+    }
+  }
+  for (const t of pinnedWanted) s.checkedTables.add(t);
+  for (let i = 0; i < pinnedWanted.length; i++) {
+    for (let j = i + 1; j < pinnedWanted.length; j++) s.checkedPairs.add(pairKey(pinnedWanted[i], pinnedWanted[j]));
+  }
+  return { changed, now };
+}
+
+// Run one 2-stage dimension key probe via `run`:
+//   - [] or [v1, ...] for <= maxKeys distinct values
+//   - { min, max, hasNull, count } for > maxKeys numeric/date values (up to PROBE_MAX_RANGE_ROWS)
+//   - { skip: true } on overflow, non-range > maxKeys, unsafe value, or any query error.
+async function executeProbe(probe, run, maxKeys = PROBE_MAX_KEYS) {
+  const isDate = probe.type === "date" || probe.type === "datetime";
+  const kExpr = isDate ? "CAST(k AS VARCHAR)" : "k";
+  try {
+    const res = await run(`SELECT ${kExpr} AS k FROM (${probe.sql}) _p LIMIT ${maxKeys + 1}`);
+    const rows = res?.rows || [];
+    const col = res?.fields?.[0]?.name ?? res?.fields?.[0] ?? "k";
+    if (rows.length <= maxKeys) {
+      const out = [];
+      for (const r of rows) {
+        const raw = Array.isArray(r) ? r[0] : (Object.hasOwn(r, col) ? r[col] : Object.values(r)[0]);
+        if (raw === null || raw === undefined) { out.push(null); continue; }
+        const v = normalizeProbeValue(raw, probe.type);
+        if (v === null) return { skip: true };
+        out.push(v);
+      }
+      return out;
+    }
+    if (!RANGE_PROBE_TYPES.has(probe.type)) return { skip: true };
+    const loExpr = isDate ? "CAST(min(k) AS VARCHAR)" : "min(k)";
+    const hiExpr = isDate ? "CAST(max(k) AS VARCHAR)" : "max(k)";
+    const agg = await run(`SELECT count(*)::BIGINT AS n, bool_or(k IS NULL) AS has_null, ${loExpr} AS lo, ${hiExpr} AS hi FROM (${probe.sql}) _p`);
+    const row = agg?.rows?.[0];
+    if (!row) return { skip: true };
+    const n = Number(Array.isArray(row) ? row[0] : row.n);
+    if (!Number.isFinite(n) || n > PROBE_MAX_RANGE_ROWS) return { skip: true };
+    const hasNull = Boolean(Array.isArray(row) ? row[1] : row.has_null);
+    const rawLo = Array.isArray(row) ? row[2] : row.lo;
+    const rawHi = Array.isArray(row) ? row[3] : row.hi;
+    const min = rawLo == null ? null : normalizeProbeValue(rawLo, probe.type);
+    const max = rawHi == null ? null : normalizeProbeValue(rawHi, probe.type);
+    if ((rawLo != null && min === null) || (rawHi != null && max === null)) return { skip: true };
+    return { min, max, hasNull, count: n };
+  } catch (_) {
+    return { skip: true };
+  }
+}
+
+// Evaluate uncached 2-stage key probes for one or more models (`recs`: [{ rec, now }]).
+// Skips probes touching pure fact tables, tables > PROBE_MAX_TABLE_ROWS, or unpinned tables.
+// Returns true if at least one probe produced an active pruning answer (not `{ skip: true }`).
+async function runProbes(probes, recs, run, snapshots, maxKeys = PROBE_MAX_KEYS) {
+  if (!probes?.length || !run) return false;
+  const toRun = [];
+  for (const p of probes) {
+    // Find which model(s) own the tables referenced by this probe.
+    const hits = [];
+    let safe = true, cached = false;
+    for (const item of recs) {
+      const touched = tablesInSql(p.sql, item.rec.tables);
+      if (!touched.size) continue;
+      if (item.rec.s.probes.has(p.key)) { cached = true; break; }
+      hits.push({ item, touched });
+      for (const t of touched) {
+        const meta = item.now.get(t);
+        if (item.rec.factTables.has(t) || meta?.snap == null || (meta.rows != null && meta.rows > PROBE_MAX_TABLE_ROWS)) {
+          safe = false;
+          break;
+        }
+      }
+      if (!safe) break;
+    }
+    if (cached || !hits.length) continue;
+    const owner = hits[0].item;
+    if (!safe) {
+      if (owner.rec.s.probes.size >= PROBE_CACHE_LIMIT) owner.rec.s.probes.clear();
+      owner.rec.s.probes.set(p.key, { skip: true });
+      continue;
+    }
+    toRun.push({ probe: p, owner, hits });
+  }
+  if (!toRun.length) return false;
+
+  const answers = await Promise.all(toRun.map(x => executeProbe(x.probe, run, maxKeys)));
+  // Verify snapshots of all touched tables did not move while probes ran.
+  const owners = [...new Set(toRun.flatMap(x => x.hits.map(h => h.item)))];
+  const afterByOwner = new Map(await Promise.all(owners.map(async o => [o, await readModelMeta(o.rec, snapshots)])));
+  let active = false;
+  toRun.forEach((x, i) => {
+    const stillPinned = x.hits.every(({ item, touched }) => {
+      const after = afterByOwner.get(item);
+      return [...touched].every(t => {
+        const a = after.get(t)?.snap, b = item.now.get(t)?.snap;
+        return a != null && a === b;
+      });
+    });
+    if (!stillPinned) return;
+    const ans = answers[i];
+    if (x.owner.rec.s.probes.size >= PROBE_CACHE_LIMIT) x.owner.rec.s.probes.clear();
+    x.owner.rec.s.probes.set(x.probe.key, ans);
+    if (!ans?.skip) active = true;
+  });
+  return active;
 }
 
 // A model's SQL name read back: { workspace, model }, or null when it is not one.
@@ -572,41 +891,159 @@ ORDER BY v.schema_name, v.view_name`;
 const NO_DDL ="Not run: a semantic model is not made or dropped " +
   `in SQL — open one in the tree, or name it <workspace>.<model>${SUFFIX} in a query.`;
 
-// REFRESH SEMANTIC VIEW v: what the data says of it (its facts, takeStats) is read again, by its next query. Its
-// definition is Fabric's, read again by Refresh on its workspace in the tree. Returns its name as SQL writes it.
+// REFRESH SEMANTIC VIEW v: what the data says of it (its facts, row counts and cached key probes) is read
+// again, by its next query. Its definition is Fabric's, read again by Refresh on its workspace in the tree.
+// Returns its name as SQL writes it.
 function refreshView(name) {
   const v = views.get(name);
   if (!v) throw new Error(`There is no semantic view ${name} open here`);
   const rec = stats.get(lc(fullName(v)));
-  if (rec) rec.s.at = null;
+  if (rec) {
+    rec.s.at.clear();
+    rec.s.rows.clear();
+    rec.s.checkedTables.clear();
+    rec.s.checkedPairs.clear();
+    rec.s.probes.clear();
+    for (const k of Object.keys(rec.s.facts.orphans)) delete rec.s.facts.orphans[k];
+    for (const k of Object.keys(rec.s.facts.trailingSpaces)) delete rec.s.facts.trailingSpaces[k];
+    rec.s.factDeps.orphans = {};
+    rec.s.factDeps.trailingSpaces = {};
+    syncCompilers(rec);
+  }
   return fullName(v);
+}
+
+// Merged probe cache across the semantic models referenced by a statement.
+function mergedProbes(recs) {
+  const map = new Map();
+  for (const rec of recs) for (const [k, v] of rec.s.probes) map.set(k, v);
+  return map;
+}
+
+// Views referenced by `sql`, deduplicated, as their `stats` records.
+function referencedRecs(sql) {
+  if (!views || !lc(String(sql)).includes(SUFFIX)) return [];
+  const seen = new Set(), out = [];
+  for (const { ref } of modelsNamed(sql)) {
+    const v = views.get(modelKey(ref.workspace, ref.model));
+    if (!v) continue;
+    const key = lc(fullName(v));
+    if (seen.has(key)) continue;
+    seen.add(key);
+    const rec = stats.get(key);
+    if (rec) out.push({ name: fullName(v), rec });
+  }
+  return out;
 }
 
 /**
  * What a statement asks, in dax-sql's words (createViews().rewrite): null when it names no
  * view, else { sql } to run, and `compiled`, dax-sql's SQL alone (sql is it, with the
  * statement as written in a comment in front). One statement.
+ *
+ * When `run` and `snapshots` are supplied, performs lazy per-query factsCheck (for touched tables
+ * only, feeding tableRows hints and calling setFacts()) and 2-stage dimension key probing
+ * (skipping pure fact tables and tables > 250k rows, cached per DuckLake snapshot).
  */
-export async function statement(sql, modules = null) {
-  if (SHOW_VIEWS.test(String(sql))) return { sql: showViewsSql() };
+export async function statement(sql, modules = null, { run = null, snapshots = null, maxKeys = PROBE_MAX_KEYS } = {}) {
+  const text = String(sql);
+  if (SHOW_VIEWS.test(text)) return { sql: showViewsSql() };
   if (!views) {
     // Nothing defined yet: only a statement about views needs the compiler loaded.
-    if (!/\bsemantic\b/i.test(String(sql))) return null;
+    if (!/\bsemantic\b/i.test(text)) return null;
     await ready(modules);
   }
-  const out = views.rewrite(String(sql));
+  const refs = run && snapshots ? referencedRecs(text) : [];
+  const rewrite = () => views.rewrite(text, refs.length ? { probes: mergedProbes(refs.map(r => r.rec)), maxKeys } : {});
+  let out = rewrite();
   if (!out) return null;
   if (out.length !== 1) throw new Error("Run one statement at a time (no ';').");
-  const [s] = out;
+  let [entry] = out;
   // dax-sql says what a statement is by its entry: { create }, { drop } (refused: see NO_DDL), { refresh }, or { sql }.
-  if (s.create || s.drop) throw new Error(NO_DDL);
-  if (s.refresh) {
-    const name = refreshView(s.refresh.name);
+  if (entry.create || entry.drop) throw new Error(NO_DDL);
+  if (entry.refresh) {
+    const name = refreshView(entry.refresh.name);
     const said = `SELECT ${sqlStr(name)} AS semantic_view, 'its facts are read again by its next query' AS refreshed`;
     return { sql: said, compiled: said };
   }
-  if (s.sql == null) throw new Error(`Not run: dax-sql gave nothing to run for this statement (${Object.keys(s).join(", ")})`);
-  return { sql: withSource(sql, s.sql), compiled: s.sql };
+  if (entry.sql == null) throw new Error(`Not run: dax-sql gave nothing to run for this statement (${Object.keys(entry).join(", ")})`);
+
+  if (refs.length) {
+    // Only check facts for model tables actually referenced in the compiled SQL (DESCRIBE / SHOW SEMANTIC touch none).
+    // When cached probes already exist (e.g. an earlier empty probe rewrote the query to FALSE, leaving 0 tables),
+    // still refresh snapshots first so a moved table evicts stale probes before deciding what is touched.
+    const active = [];
+    let factsChanged = false;
+    for (const { name, rec } of refs) {
+      const touched = tablesInSql(entry.sql, rec.tables);
+      if (!touched.size && !rec.s.probes.size) continue;
+      const r = await takeStatsOf(name, touched.size ? run : null, snapshots, touched);
+      if (r.changed) factsChanged = true;
+      if (touched.size) active.push({ rec, now: r.now });
+    }
+    if (factsChanged) {
+      out = rewrite();
+      if (out?.length === 1 && out[0].sql != null) [entry] = out;
+      // Recompute touched tables / active models if clearing stale probes restored dropped table scans.
+      active.length = 0;
+      let moreChanged = false;
+      for (const { name, rec } of refs) {
+        const touched = tablesInSql(entry.sql, rec.tables);
+        if (!touched.size) continue;
+        const r = await takeStatsOf(name, run, snapshots, touched);
+        active.push({ rec, now: r.now });
+        if (r.changed) moreChanged = true;
+      }
+      if (moreChanged) {
+        out = rewrite();
+        if (out?.length === 1 && out[0].sql != null) [entry] = out;
+      }
+    }
+    if (active.length && entry.probes?.length) {
+      const gotProbes = await runProbes(entry.probes, active, run, snapshots, maxKeys);
+      if (gotProbes) {
+        out = rewrite();
+        if (out?.length === 1 && out[0].sql != null) [entry] = out;
+      }
+    }
+  }
+  return { sql: withSource(text, entry.sql), compiled: entry.sql };
+}
+
+/**
+ * Compile an Explore/Pivot model query for registered semantic model `name` with lazy per-query
+ * factsCheck, tableRows hints, and 2-stage dimension key probes. Falls back cleanly when `name`
+ * is not a registered semantic view (e.g. a single-table Pivot via tableModel).
+ */
+export async function compileExplore(name, sql, { run = null, snapshots = null, maxKeys = PROBE_MAX_KEYS } = {}) {
+  const rec = stats.get(lc(name));
+  if (!rec || !rec.exploreCompiler) return null;
+  const text = String(sql);
+  if (rec.exploreCompiler.isDax?.(text)) throw new Error("Explore takes SQL: SELECT … FROM the model, or SQL over the tables");
+  const compile = () => rec.exploreCompiler.compileStatement(text, name, run && snapshots ? { probes: rec.s.probes, maxKeys } : {});
+  let res = compile();
+  if (run && snapshots && res.sql !== text) {
+    let touched = tablesInSql(res.sql, rec.tables);
+    if (touched.size || rec.s.probes.size) {
+      let r = await takeStatsOf(name, touched.size ? run : null, snapshots, touched);
+      if (r.changed) {
+        res = compile();
+        touched = tablesInSql(res.sql, rec.tables);
+        if (touched.size) {
+          r = await takeStatsOf(name, run, snapshots, touched);
+          if (r.changed) res = compile();
+        }
+      }
+      if (touched.size) {
+        const probes = res.probes ?? (res.relations || []).flatMap(rel => rel.probes ?? []);
+        if (probes.length) {
+          const gotProbes = await runProbes(probes, [{ rec, now: r.now }], run, snapshots, maxKeys);
+          if (gotProbes) res = compile();
+        }
+      }
+    }
+  }
+  return res.sql === text ? res.sql : withSource(text, res.sql);
 }
 
 // A view's Direct Lake tables: the model's table name, the engine's view of it — which SQL

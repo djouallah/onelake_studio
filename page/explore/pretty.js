@@ -79,9 +79,9 @@ function prettyYaml(text, { refused = null, standard = null } = {}) {
   }).join('\n');
 }
 
-// The lines of each `dialects:` item whose dialect isn't `standard`, by index: from its `- ` to its
-// last line indented past that dash, a | block included. Its `dialect:` is read wherever it is in the item.
-const DIALECTS_KEY = /^(\s*(?:-\s+)*)dialects\s*:\s*(?:#.*)?$/;
+// The lines of each `nonportable_dialects:` / `dialects:` item whose dialect isn't `standard`, by index: from its `- `
+// to its last line indented past that dash, a | block included. Its `dialect:` is read wherever it is in the item.
+const DIALECTS_KEY = /^(\s*(?:-\s+)*)(?:nonportable_)?dialects\s*:\s*(?:#.*)?$/;
 const DIALECT = /^dialect\s*:\s*['"]?([^'"\s#]+)/;
 const indentOf = l => /^\s*/.exec(l)[0].length;
 function foreignDialectLines(lines, standard) {

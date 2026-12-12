@@ -503,14 +503,15 @@ async function localAll(c) {
 }
 
 /**
- * The DuckLake snapshot each lake table is at: the last one that changed it (made it, or added or ended a data file
- * or a delete file of it), by name. A table the lake doesn't have is left out. What a fact read from a table's rows
- * holds for: while its snapshot stays, so do its rows.
+ * The DuckLake snapshot and approximate live row count of each lake table, by name, from DuckLake's own metadata
+ * tables (no data files read). A table the lake doesn't have is left out.
  */
-async function snapshotsOf(c, names) {
+async function tableMetaOf(c, names) {
   if (!names.length) return {};
   const out = {};
-  for (const r of await rows(c, `SELECT t.table_name AS name, max(x.s)::BIGINT AS snap
+  for (const r of await rows(c, `SELECT t.table_name AS name, max(x.s)::BIGINT AS snap,
+      CASE WHEN s.record_count IS NULL THEN NULL
+        ELSE greatest(0, s.record_count - coalesce(d.deleted, 0))::BIGINT END AS rows
       FROM ${META}.ducklake_table t JOIN (
         SELECT table_id, begin_snapshot AS s FROM ${META}.ducklake_table
         UNION ALL SELECT table_id, begin_snapshot FROM ${META}.ducklake_data_file
@@ -518,9 +519,25 @@ async function snapshotsOf(c, names) {
         UNION ALL SELECT table_id, begin_snapshot FROM ${META}.ducklake_delete_file
         UNION ALL SELECT table_id, end_snapshot FROM ${META}.ducklake_delete_file WHERE end_snapshot IS NOT NULL) x
         ON x.table_id = t.table_id
+      LEFT JOIN ${META}.ducklake_table_stats s ON s.table_id = t.table_id
+      LEFT JOIN (SELECT table_id, sum(delete_count)::BIGINT AS deleted
+        FROM ${META}.ducklake_delete_file WHERE end_snapshot IS NULL GROUP BY table_id) d
+        ON d.table_id = t.table_id
       WHERE t.end_snapshot IS NULL AND t.table_name IN (${names.map(q).join(', ')})
-      GROUP BY t.table_name`)) out[r.name] = Number(r.snap);
+      GROUP BY t.table_name, s.record_count, d.deleted`)) {
+    out[r.name] = { snap: Number(r.snap), rows: r.rows == null ? null : Number(r.rows) };
+  }
   return out;
 }
 
-module.exports = { readDelta, readIceberg, syncTable, attachLake, syncedOf, syncedBrief, syncedAll, localAll, snapshotsOf, rows, META };
+/**
+ * The DuckLake snapshot each lake table is at: the last one that changed it (made it, or added or ended a data file
+ * or a delete file of it), by name. A table the lake doesn't have is left out. What a fact read from a table's rows
+ * holds for: while its snapshot stays, so do its rows.
+ */
+async function snapshotsOf(c, names) {
+  const meta = await tableMetaOf(c, names);
+  return Object.fromEntries(Object.entries(meta).map(([k, v]) => [k, v.snap]));
+}
+
+module.exports = { readDelta, readIceberg, syncTable, attachLake, syncedOf, syncedBrief, syncedAll, localAll, snapshotsOf, tableMetaOf, rows, META };

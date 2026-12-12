@@ -33,8 +33,8 @@ const PAGES = [['model', 'Model'], ['pivot', 'Pivot']];
 //   compiler         dax-sql's compiler over the model, with the host's tableSource and
 //                    query.js's EXPLORE_CASTS
 //   run(sql)         a compiled SQL's result: { fields, rows, numRows, truncated?, limit? }
-//   prepare()        (optional) awaited before the shelves' query compiles: what the data says of the
-//                    model, read once, which the compiler then uses
+//   compile(text)    (optional) async compiler for the shelves' query (lazy factsCheck + 2-stage key probes)
+//   prepare()        (optional) awaited before the shelves' query compiles when `compile` is omitted
 //   echarts()        ECharts (a promise)
 //   worldMap()       (optional) the world's outline, a GeoJSON (a promise): what a map draws over
 //   saveText(name, text)  a CSV saved: answers where (or null: dismissed)
@@ -322,7 +322,14 @@ export function mountExplore(root, ctx) {
   showText(!!ctx.openOnText && ctx.text != null);
 
   // --- Running: compiled once, answered from this view's results when it ran before ---
-  const compile = text => compileModelSql(ctx.compiler, text, ctx.name);
+  const compile = async text => {
+    if (ctx.compile) {
+      const sql = await ctx.compile(text);
+      if (sql != null) return sql;
+    }
+    await ctx.prepare?.();
+    return compileModelSql(ctx.compiler, text, ctx.name);
+  };
   // Results, kept for the life of this view by the SQL that produced them: the model is read
   // only, so the same SQL is the same rows — the pivot toggling Totals or swapping back, Show
   // SQL's unedited box, are answered here. Only answers are kept, never a failure or a Stop;
@@ -386,7 +393,7 @@ export function mountExplore(root, ctx) {
     explorer = createExplorer(pivotPage, {
       model: async () => ctx.tmsl,
       name: ctx.name,
-      run: async text => { await ctx.prepare?.(); return (await run(compile(text))).rows; },
+      run: async text => (await run(await compile(text))).rows,
       cancel: ctx.cancel,
       chart: box => {
         if (!charts.has(box)) { charts.set(box, echarts.init(box, 'studio')); resized.observe(box); }
@@ -405,12 +412,13 @@ export function mountExplore(root, ctx) {
   // model's SQL the shelves make (SELECT … FROM the model), and the SQL it compiles to. Pivot has no SQL box:
   // its query is always the shelves' (a JSON visual query, the SQL made from it behind the scenes).
   let planMode = false;
-  function openPlan() {
+  async function openPlan() {
     const q = explorer?.query()?.sql;
     if (!q) { setStatus('Put a field on the shelves first', 'error'); return; }
     let sql;
-    try { sql = compile(q); }
+    try { sql = await compile(q); }
     catch (e) { setStatus(`Plan: ${e.message}`, 'error'); return; }
+    if (destroyed) return;
     planMode = true;
     planView.replaceChildren(createPlanView({
       sql: [{ label: 'Model SQL', text: q }, { label: 'Compiled SQL', text: sql }],
@@ -444,9 +452,8 @@ export function mountExplore(root, ctx) {
     csvBtn.disabled = true;
     csvBtn.textContent = 'Exporting…';
     try {
-      await ctx.prepare?.();
       // Every column as DuckDB prints it: a DATE, TIMESTAMP or DECIMAL would otherwise be its raw number.
-      const res = await run(`SELECT COLUMNS(*)::VARCHAR FROM (\n${compile(base)}\n)`, { fresh: true });
+      const res = await run(`SELECT COLUMNS(*)::VARCHAR FROM (\n${await compile(base)}\n)`, { fresh: true });
       const text = toCsv(res.fields, res.rows, { eol: '\n' }) + '\n';
       const saved = await ctx.saveText(`${ctx.name}.csv`, text);
       if (saved) setStatus(`Saved ${res.rows.length.toLocaleString()} rows${typeof saved === 'string' ? ` to ${saved}` : ''}` +

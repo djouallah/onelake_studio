@@ -425,7 +425,7 @@ async function openModelView(file, text = null, { fromOneLake = text == null, op
     modelView = mountExplore($('modelView'), {
       // The tab and the header already say the file: the bar says only the model's name.
       name: m.name, tmsl: modelOf(m.exploreCompiler.describe()), compiler: m.exploreCompiler,
-      prepare: () => modelStats(() => semantic.takeStatsOf(m.name, runStats, engine.tableSnapshots)),
+      compile: text => modelStats(() => semantic.compileExplore(m.name, text, { run: runStats, snapshots: engine.tableMeta })),
       text: file.viewText ?? bim, ext: file.viewText != null ? 'yaml' : (/\.([^.]+)$/.exec(file.name) || [])[1] || '',
       fabricView: !!file.fabricView,
       dialectStandard: semantic.ossieStandard(),
@@ -547,7 +547,7 @@ const runStats = sql => engine.runSql(sql);
 async function modelStats(take) {
   let shown = false;
   const said = setTimeout(() => { shown = true; setStatus("Reading the model's keys…"); }, 100);
-  try { await take(); } finally {
+  try { return await take(); } finally {
     clearTimeout(said);
     if (shown) setStatus('Running…');
   }
@@ -902,7 +902,7 @@ async function showPlan(text) {
     await engineReady;
     await viewsFor(text);
     await openModels(text);
-    const model = await semantic.statement(text, null);
+    const model = await modelStats(() => semantic.statement(text, null, { run: runStats, snapshots: engine.tableMeta }));
     lastRun.rewritten = !!model;
     const sql = model ? model.sql : text.replace(/;\s*$/, '');
     if (my !== selSeq) return false;
@@ -990,16 +990,16 @@ async function runQuery({ sql, doc = true, ext = '', summarize = null } = {}) {
     const source = summarize != null ? String(summarize) : sql;
     await viewsFor(source);
     await openModels(source);
-    await modelStats(() => semantic.takeStats(source, runStats, engine.tableSnapshots));
     if (stale()) return false;
     const onRows = n => { rowsSoFar = n; };
+    const compileOpts = { run: runStats, snapshots: engine.tableMeta };
     let model = null, statementSql;
     if (summarize != null) {
       // The SUMMARIZE is of the SQL the query compiles to.
-      const compiled = await semantic.statement(source, null).catch(() => null);
+      const compiled = await modelStats(() => semantic.statement(source, null, compileOpts)).catch(() => null);
       statementSql = `SUMMARIZE ${(compiled ? compiled.sql : source).trim().replace(/;+\s*$/, '')}`;
     } else {
-      model = await semantic.statement(sql, null);
+      model = await modelStats(() => semantic.statement(sql, null, compileOpts));
       statementSql = model ? model.sql : sql;
     }
     if (stale()) return false;
@@ -1928,7 +1928,7 @@ async function profileResult() {
 async function exportQuery() {
   if (!currentSql) return null;
   const name = ($('activeTable').textContent || 'query').replace(/^Query: /, '');
-  const model = await semantic.statement(currentSql, null);
+  const model = await modelStats(() => semantic.statement(currentSql, null, { run: runStats, snapshots: engine.tableMeta }));
   return engine.exportResult({ sql: model ? model.sql : currentSql, name });
 }
 

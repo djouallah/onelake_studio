@@ -163,6 +163,14 @@ function createHostMethods({ onelake, engine, onStatus = () => {}, saveFile = nu
       const names = (x && Array.isArray(x.names) ? x.names : []).map(String);
       return engine.tableSnapshots ? engine.tableSnapshots(names) : names.map(() => null);
     },
+    // The DuckLake snapshot and live row count (`{ snap, rows }`) of each table by its SQL name: no OneLake request,
+    // no data scan. page/semantic.js uses this for snapshot pinning, lazy factsCheck, tableRows hints, and probe guards.
+    'lake.tableMeta': async x => {
+      const names = (x && Array.isArray(x.names) ? x.names : []).map(String);
+      if (engine.tableMeta) return engine.tableMeta(names);
+      if (engine.tableSnapshots) return (await engine.tableSnapshots(names)).map(s => (s == null ? null : { snap: s, rows: null }));
+      return names.map(() => null);
+    },
     // A Delta table's own log: its state as of the converted version, and its commits a
     // page at a time. The engine is passed for the checkpoint, the one log file that is parquet.
     'onelake.deltaState': x => onelake.deltaState(lhOf(x), tableOf(x), { run: sql => engine.call('query', [sql]) }),

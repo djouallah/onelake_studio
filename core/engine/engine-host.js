@@ -41,7 +41,7 @@ const { sqlStr, quoteIdent, storedFault, ONELAKE_SCOPES, scopeOfUrl, oneLakeScop
 const { sqlName, sqlPart, itemPart, displayName, abfssUrl, MODEL_KIND, modelSqlName, ENGINE_DB } = require('../names');
 const { revalidate, sameAnswer } = require('../onelake/store');
 const { mapPool } = require('../onelake/http');
-const { readDelta, readIceberg, syncTable, attachLake, syncedOf, syncedBrief, syncedAll, localAll, snapshotsOf } = require('../lake/onelaketable');
+const { readDelta, readIceberg, syncTable, attachLake, syncedOf, syncedBrief, syncedAll, localAll, snapshotsOf, tableMetaOf } = require('../lake/onelaketable');
 const { createTableService, httpsDownload, openedSince, heldOn } = require('../lake/tableservice');
 const { tableReadCopies, TABLE_READ_FOLDER } = require('../lake/tableread');
 
@@ -796,8 +796,9 @@ function createEngineHost({ extensionDir, onLog = () => {}, onCatalog = () => {}
   const lakeTablesHere = () => withConn(c => syncedAll(c), agentLive);
   // Each lake table's folder and how many of its files are still only on OneLake: what the tree's check says.
   const lakeLocalHere = () => withConn(c => localAll(c), agentLive);
-  // Each lake table's DuckLake snapshot, by name (onelaketable.js snapshotsOf).
+  // Each lake table's DuckLake snapshot (and live row count), by name (onelaketable.js snapshotsOf / tableMetaOf).
   const lakeSnapshotsHere = names => withConn(c => snapshotsOf(c, names), agentLive);
+  const lakeTableMetaHere = names => withConn(c => tableMetaOf(c, names), agentLive);
   const lakeOf = which => (remote ? instance.lakeTable(which) : lakeTable(which));
   // The lake's name for a table it holds, or null: asks nothing of OneLake (health.js reads its files by it).
   const lakeName = async w => {
@@ -1821,17 +1822,12 @@ function createEngineHost({ extensionDir, onLog = () => {}, onCatalog = () => {}
   const lakeTables = () => init().then(() => (remote ? instance.lakeTables() : capabilities.lake ? lakeTablesHere() : []));
   const lakeLocal = () => init().then(() => (remote ? instance.lakeLocal() : capabilities.lake ? lakeLocalHere() : []));
   const lakeSnapshots = names => init().then(() => (remote ? instance.lakeSnapshots(names) : capabilities.lake ? lakeSnapshotsHere(names) : {}));
-  /**
-   * The DuckLake snapshot of each table named by its SQL name (ws.item.schema.table), in order: null for one the lake
-   * doesn't hold (a table read through the table read API, a view of Files/, one never read here). Asks nothing of
-   * OneLake, and over the control pipe on a shared engine, so it is no line in Logs: semantic.js asks it before each
-   * model query, to know whether what it read of the data still holds.
-   */
-  async function tableSnapshots(names) {
+  const lakeTableMeta = names => init().then(() => (remote ? instance.lakeTableMeta(names) : capabilities.lake ? lakeTableMetaHere(names) : {}));
+  async function lakeNamesOf(names) {
     await init();
     const list = (Array.isArray(names) ? names : []).map(String);
     if (!capabilities.lake || !resolveTable) return list.map(() => null);
-    const lake = await Promise.all(list.map(async n => {
+    return Promise.all(list.map(async n => {
       try {
         const [ref] = tableRefs(`SELECT * FROM ${n}`);
         const r = ref && await resolveTable(ref, {});
@@ -1839,8 +1835,28 @@ function createEngineHost({ extensionDir, onLog = () => {}, onCatalog = () => {}
         return (await lakeOf({ deltaTable: r.deltaTable || null, metadataLocation: r.metadataLocation || null, check: true })).name || null;
       } catch (_) { return null; }
     }));
-    const snaps = await lakeSnapshots([...new Set(lake.filter(Boolean))]);
+  }
+  /**
+   * The DuckLake snapshot of each table named by its SQL name (ws.item.schema.table), in order: null for one the lake
+   * doesn't hold (a table read through the table read API, a view of Files/, one never read here). Asks nothing of
+   * OneLake, and over the control pipe on a shared engine, so it is no line in Logs: semantic.js asks it before each
+   * model query, to know whether what it read of the data still holds.
+   */
+  async function tableSnapshots(names) {
+    const lake = await lakeNamesOf(names);
+    const wanted = [...new Set(lake.filter(Boolean))];
+    const snaps = wanted.length ? await lakeSnapshots(wanted) : {};
     return lake.map(l => (l && snaps[l] != null ? Number(snaps[l]) : null));
+  }
+  /**
+   * The DuckLake snapshot and live row count (`{ snap, rows }`) of each table named by its SQL name, in order: null
+   * for one the lake doesn't hold. Reads DuckLake's metadata catalog only (no data files, no OneLake requests).
+   */
+  async function tableMeta(names) {
+    const lake = await lakeNamesOf(names);
+    const wanted = [...new Set(lake.filter(Boolean))];
+    const meta = wanted.length ? await lakeTableMeta(wanted) : {};
+    return lake.map(l => (l && meta[l] != null ? { snap: Number(meta[l].snap), rows: meta[l].rows == null ? null : Number(meta[l].rows) } : null));
   }
   // On this window's token, as a statement is: the server's secret may hold one that expired since its last statement.
   const syncLakeTable = which => init().then(() => withAuthRetry(() => (remote ? instance.lakeSync(which) : lakeSync(which))));
@@ -2038,7 +2054,7 @@ function createEngineHost({ extensionDir, onLog = () => {}, onCatalog = () => {}
   }
 
   const api = { call, close, copyToTemp, exportTo, agentQuery, keepTable, othersRunning, catalogChanged, warm, maxRows, forTab, boot, stats,
-                readLog, emptyLog, relisten, setStorageToken, allowStorage: allowStorageHere, lakeTable, lakeName, lakeSync: syncLakeTable, lakeTables, lakeLocal, lakeSnapshots, tableSnapshots, lakeStats, lakeFetch, lakeStop, keepWhole, logs, health,
+                readLog, emptyLog, relisten, setStorageToken, allowStorage: allowStorageHere, lakeTable, lakeName, lakeSync: syncLakeTable, lakeTables, lakeLocal, lakeSnapshots, lakeTableMeta, tableSnapshots, tableMeta, lakeStats, lakeFetch, lakeStop, keepWhole, logs, health,
                 icebergAttach: ({ warehouse }) => iceAttach(warehouse), icebergDetach: ({ name }) => iceDetach(name),
                 deltaAttach: ({ folder }) => deltaAttach(folder), deltaDetach: ({ name }) => deltaDetach(name) };
   return api;
