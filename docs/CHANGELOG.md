@@ -4,6 +4,7 @@
 
 ### Changed
 
+- **DuckDB upgraded to `v2.0.1`** (`@duckdb/node-api` `2.0.1-r.1` and bundled `v2.0.1` extensions).
 - **dax-sql updated to latest `stable` (`cc308f5`) with engine optimizations learned from `dax-sql-duckdb`:**
   - Faster compilation and better DuckDB 2.0 codegen (production Substrait check gated off, leaner CTE materialization
     and scalar inlining, Ossie `0.3.0.dev0` `nonportable_dialects` and window expressions).
