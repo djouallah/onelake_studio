@@ -90,10 +90,11 @@ and joins at step 3.
    - `lake.tableMeta` reads each table's DuckLake snapshot and live row count (`{ snap, rows }`) from the lake's
      metadata catalog with no data scan or OneLake request. Row counts feed dax-sql's `tableRows` cardinality hints
      (avoiding near-fact-grain CTE materialization and counterproductive pre-aggregation).
-   - `factsCheck` runs lazily only for the pinned tables touched by the query (checking orphans and trailing spaces in
-     one statement) and caches answers per table snapshot, calling `setFacts()` so dax-sql's compiled SQL cache and
-     padded-column state stay in sync. When a single table's snapshot moves, only facts touching that table (and cached
-     probes) are evicted.
+   - `orphanCheck` runs lazily only for relationships whose two pinned tables are both touched by the query (one
+     `EXISTS` check per relationship with `sample = 0`, skipping single-table queries and never scanning string columns
+     for Direct Lake's 32,764-char limit, matching `dax-sql-duckdb`) and caches answers per table snapshot, calling
+     `setFacts()` so dax-sql's compiled SQL cache stays in sync. When a table's snapshot moves, only orphan facts
+     touching that table (and cached probes) are evicted.
    - 2-stage dimension key probes (`views.rewrite` / `compileStatement` with `{ probes, maxKeys: 1000 }`) push
      selective small-dimension filters onto the fact scan as `=` / `IN (...)` / `FALSE` or numeric/date `[min, max]`
      ranges for DuckLake and Parquet file pruning. Probes touching pure fact tables, tables over 250,000 rows, or

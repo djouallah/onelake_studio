@@ -9,10 +9,11 @@
     and scalar inlining, Ossie `0.3.0.dev0` `nonportable_dialects` and window expressions).
   - **Zero-scan `tableRows` hints:** DuckLake's `ducklake_table_stats` feeds live row counts alongside snapshots
     (`lake.tableMeta`), letting dax-sql skip counterproductive fact pre-aggregation and near-fact-grain CTEs.
-  - **Lazy per-query `factsCheck` and `setFacts()` invalidation:** orphan and trailing-space checks now run only for
-    tables touched by the current query (skipping metadata statements like `DESCRIBE` / `SHOW SEMANTIC …`), evict only
-    the moved table's facts when a snapshot advances, and call `setFacts()` so dax-sql's SQL cache and trailing-space
-    scans refresh in place.
+  - **Lazy per-query `orphanCheck` and `setFacts()` invalidation:** relationship orphan checks now run via
+    `orphanCheck({ only })` only when both tables of a relationship are touched by the query (zero check queries for
+    single-table fact queries or `DESCRIBE` / `SHOW SEMANTIC …`, and no 32,764-char full-table string scans on wide
+    fact tables, matching `dax-sql-duckdb`), evict only the moved table's facts when a snapshot advances, and call
+    `setFacts()` so dax-sql's SQL cache refreshes in place.
   - **2-stage dimension key probes:** selective filters on small pinned dimension tables (`<= 250k` rows, never pure
     fact tables) are probed once per snapshot and pushed onto fact scans as `=` / `IN (...)` / `FALSE` or numeric/date
     `[min, max]` ranges for DuckLake and Parquet pruning across SQL tabs, Explore/Pivot, and the CLI.

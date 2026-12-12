@@ -73,20 +73,15 @@ const PROBE_CACHE_LIMIT = 2000;
 const RANGE_PROBE_TYPES = new Set(["int", "double", "decimal", "date", "datetime"]);
 
 const makeState = () => ({
-  facts: { orphans: {}, trailingSpaces: {} },
-  // Fact key -> lower-cased model table names it depends on (for targeted per-table invalidation).
-  factDeps: { orphans: {}, trailingSpaces: {} },
+  facts: { orphans: {} },
+  // Relationship key -> lower-cased model table names it depends on (for targeted per-table invalidation).
+  factDeps: { orphans: {} },
   // Per-table DuckLake snapshot (number | null) and approximate live row count (number | null).
   at: new Map(),
   rows: new Map(),
-  // Tables checked for trailingSpaces and table pairs checked for orphans at their current snapshots.
-  checkedTables: new Set(),
-  checkedPairs: new Set(),
   // Cached 2-stage key probe answers: probe key -> Array | { min, max, hasNull, count } | { skip: true }.
   probes: new Map(),
 });
-
-const pairKey = (a, b) => (a < b ? `${a}\u0000${b}` : `${b}\u0000${a}`);
 
 // Pure fact tables (on the many side of a relationship and not on the one side of any relationship):
 // key probes touching a pure fact table are skipped so probing never scans large fact tables.
@@ -106,13 +101,15 @@ function pureFactTables(model) {
   return out;
 }
 
-// Clear dax-sql's compiled SQL cache and rebuild padded-scan metadata from our live callbacks
-// without rebuilding Model.
+// Clear dax-sql's compiled SQL cache in place without rebuilding Model.
 function syncCompilers(rec) {
-  const empty = { trailingSpaces: {} };
+  const empty = {};
   if (rec.compiler?.setFacts) rec.compiler.setFacts(empty);
   if (rec.exploreCompiler?.setFacts) rec.exploreCompiler.setFacts(empty);
 }
+
+const boolAnswer = v => (v === true || v === false ? v
+  : typeof v === "string" && /^\s*(true|false)\s*$/i.test(v) ? /true/i.test(v) : undefined);
 
 // Parse either tableMeta ({ snap, rows } | null) or legacy tableSnapshots (number | null).
 function parseMeta(v) {
@@ -399,11 +396,12 @@ export async function defineView(name, path, text, mode = "replace", modules = n
   const sig = JSON.stringify([path, text, [...lake.values()].map(l => l.ident)]);
   const was = stats.get(lc([schema, viewName(name)].map(sqlPart).join(".")));
   const s = was && was.sig === sig ? was.s : makeState();
-  // Live callbacks read from `s`: freshStats updates `s` and calls setFacts({ trailingSpaces: {} })
-  // on both compilers to clear dax-sql's compiled SQL cache and rebuild padded-scan metadata in place.
+  // Live callbacks read from `s`: freshStats updates `s` and calls setFacts({}) on both compilers to
+  // clear dax-sql's compiled SQL cache in place. Like dax-sql-duckdb, we check relationship orphans
+  // lazily and never run trailingSpacesCheck (which scans every string/date column for Direct Lake's
+  // 32,764-char / pre-1899 limits and costs tens of seconds on wide fact tables).
   const known = {
     orphans: r => (Object.hasOwn(s.facts.orphans, r.key) ? s.facts.orphans[r.key] : undefined),
-    trailingSpaces: c => s.facts.trailingSpaces[c.key] === true,
     tableRows: t => s.rows.get(lc(t.name)),
   };
   const at = { path, mode, db: MODEL_DB, schema, tableSource, tablesFrom: where.join(", ") || null, ...known };
@@ -414,11 +412,10 @@ export async function defineView(name, path, text, mode = "replace", modules = n
   const exploreCompiler = createCompiler(model, { tableSource, castOutput: EXPLORE_CASTS, ...known });
   if (done === "created") {
     lakes.set(lc(v.sqlName), lake);
-    const tableNames = new Map((bim?.model?.tables ?? []).map(t => [lc(t.name), t.name]));
     stats.set(lc(fullName(v)), {
       s, compiler: v.compiler, exploreCompiler, sig,
       tables: new Map([...lake].map(([table, l]) => [table, l.ident])),
-      tableNames, factTables: pureFactTables(v.compiler.model), pending: null,
+      factTables: pureFactTables(v.compiler.model), rels: null, pending: null,
     });
   }
   return { name: fullName(v), view: modelOf(v.name), schema, file: basename(path), sample: sampleQuery(v),
@@ -614,24 +611,15 @@ export function takeStatsOf(name, run, snapshots, touched = null) {
   return next;
 }
 
-// Evict cached facts and probe results touching any table in `moved`.
+// Evict cached orphan facts and probe results touching any table in `moved`.
 function evictTables(s, moved) {
   if (!moved.size) return false;
   let removed = false;
-  for (const t of moved) {
-    s.checkedTables.delete(t);
-    for (const pk of [...s.checkedPairs]) {
-      const [a, b] = pk.split("\u0000");
-      if (a === t || b === t) s.checkedPairs.delete(pk);
-    }
-  }
-  for (const kind of ["orphans", "trailingSpaces"]) {
-    for (const [k, deps] of Object.entries(s.factDeps[kind])) {
-      if (deps.some(d => moved.has(d))) {
-        delete s.facts[kind][k];
-        delete s.factDeps[kind][k];
-        removed = true;
-      }
+  for (const [k, deps] of Object.entries(s.factDeps.orphans)) {
+    if (deps.some(d => moved.has(d))) {
+      delete s.facts.orphans[k];
+      delete s.factDeps.orphans[k];
+      removed = true;
     }
   }
   if (s.probes.size) { s.probes.clear(); removed = true; }
@@ -646,7 +634,7 @@ async function readModelMeta(rec, snapshots) {
 }
 
 async function freshStats(rec, run, snapshots, touched = null) {
-  const { s, compiler, tables, tableNames } = rec;
+  const { s, compiler, tables } = rec;
   const names = [...tables.keys()];
   const now = await readModelMeta(rec, snapshots);
 
@@ -667,78 +655,46 @@ async function freshStats(rec, run, snapshots, touched = null) {
   if (evictTables(s, moved)) changed = true;
   if (changed) syncCompilers(rec);
 
-  // Determine which pinned tables still need facts checked for this query.
+  // Determine which pinned tables are touched; orphan checks need at least two distinct pinned tables
+  // (a relationship joins two tables). Single-table fact queries run zero check queries.
   const wanted = touched ? names.filter(t => touched.has(t)) : names;
   const pinnedWanted = wanted.filter(t => now.get(t)?.snap != null);
-  if (!pinnedWanted.length) return { changed, now };
+  if (pinnedWanted.length < 2 || !run) return { changed, now };
 
-  let needsCheck = false;
-  for (const t of pinnedWanted) if (!s.checkedTables.has(t)) { needsCheck = true; break; }
-  if (!needsCheck) {
-    for (let i = 0; i < pinnedWanted.length && !needsCheck; i++) {
-      for (let j = i + 1; j < pinnedWanted.length; j++) {
-        if (!s.checkedPairs.has(pairKey(pinnedWanted[i], pinnedWanted[j]))) { needsCheck = true; break; }
-      }
-    }
-  }
-  if (!needsCheck || !run) return { changed, now };
+  const pinnedSet = new Set(pinnedWanted);
+  rec.rels ??= compiler.orphanCheck().rels.map(r => ({ key: r.key, deps: [lc(r.many.table), lc(r.one.table)] }));
+  const unchecked = rec.rels.filter(r => !Object.hasOwn(s.facts.orphans, r.key) && r.deps.every(d => pinnedSet.has(d)));
+  if (!unchecked.length) return { changed, now };
 
-  // Ask dax-sql which facts apply to the pinned touched tables, then query only the unchecked ones.
-  const modelTables = pinnedWanted.map(t => tableNames.get(t) || t);
-  const scope = compiler.factsCheck({ tables: modelTables });
-  const unchecked = [
-    ...Object.keys(scope.tables.orphans).filter(k => !Object.hasOwn(s.facts.orphans, k)),
-    ...Object.keys(scope.tables.trailingSpaces).filter(k => !Object.hasOwn(s.facts.trailingSpaces, k)),
-  ];
+  // Run orphanCheck({ only }) with sample=0: one lightweight EXISTS per relationship, no orphanSample
+  // ROW_NUMBER() scans and no 32,764-char string column scans (matching dax-sql-duckdb).
+  const check = compiler.orphanCheck({ only: unchecked.map(r => r.key) });
+  if (!check.sql) return { changed, now };
+  const row = (await run(check.sql)).rows[0] || {};
+  const after = await readModelMeta(rec, snapshots);
+  const stillPinned = table => {
+    const a = after.get(lc(table))?.snap, b = now.get(lc(table))?.snap;
+    return a != null && (b == null || a === b);
+  };
   let ran = false;
-  if (unchecked.length) {
-    const check = unchecked.length === Object.keys(scope.tables.orphans).length + Object.keys(scope.tables.trailingSpaces).length
-      ? scope
-      : compiler.factsCheck({ tables: modelTables, only: unchecked });
-    if (check.sql) {
-      const got = check.read((await run(check.sql)).rows[0] || {});
-      const after = await readModelMeta(rec, snapshots);
-      const stillPinned = table => {
-        const a = after.get(lc(table))?.snap, b = now.get(lc(table))?.snap;
-        return a != null && (b == null || a === b);
-      };
-      for (const [k, v] of Object.entries(got.orphans)) {
-        const deps = check.tables.orphans[k].map(lc);
-        if (deps.every(stillPinned)) {
-          s.facts.orphans[k] = v;
-          s.factDeps.orphans[k] = deps;
-          ran = true;
-        }
-      }
-      for (const [k, v] of Object.entries(got.trailingSpaces)) {
-        const deps = check.tables.trailingSpaces[k].map(lc);
-        if (deps.every(stillPinned)) {
-          s.facts.trailingSpaces[k] = v;
-          s.factDeps.trailingSpaces[k] = deps;
-          ran = true;
-        }
-      }
-      for (const t of names) {
-        const cur = after.get(t) || { snap: null, rows: null };
-        s.at.set(t, cur.snap);
-        if (cur.rows != null) s.rows.set(t, cur.rows);
-      }
-      for (const t of pinnedWanted) if (stillPinned(t)) s.checkedTables.add(t);
-      for (let i = 0; i < pinnedWanted.length; i++) {
-        if (!stillPinned(pinnedWanted[i])) continue;
-        for (let j = i + 1; j < pinnedWanted.length; j++) {
-          if (stillPinned(pinnedWanted[j])) s.checkedPairs.add(pairKey(pinnedWanted[i], pinnedWanted[j]));
-        }
-      }
-      if (ran) { syncCompilers(rec); changed = true; }
-      return { changed, now: after };
+  check.rels.forEach((rel, i) => {
+    const col = `o${i}`;
+    const raw = Array.isArray(row) ? row[i] : row[col];
+    const v = boolAnswer(raw);
+    const deps = [lc(rel.many.table), lc(rel.one.table)];
+    if (v !== undefined && deps.every(stillPinned)) {
+      s.facts.orphans[rel.key] = v;
+      s.factDeps.orphans[rel.key] = deps;
+      ran = true;
     }
+  });
+  for (const t of names) {
+    const cur = after.get(t) || { snap: null, rows: null };
+    s.at.set(t, cur.snap);
+    if (cur.rows != null) s.rows.set(t, cur.rows);
   }
-  for (const t of pinnedWanted) s.checkedTables.add(t);
-  for (let i = 0; i < pinnedWanted.length; i++) {
-    for (let j = i + 1; j < pinnedWanted.length; j++) s.checkedPairs.add(pairKey(pinnedWanted[i], pinnedWanted[j]));
-  }
-  return { changed, now };
+  if (ran) { syncCompilers(rec); changed = true; }
+  return { changed, now: after };
 }
 
 // Run one 2-stage dimension key probe via `run`:
@@ -901,13 +857,9 @@ function refreshView(name) {
   if (rec) {
     rec.s.at.clear();
     rec.s.rows.clear();
-    rec.s.checkedTables.clear();
-    rec.s.checkedPairs.clear();
     rec.s.probes.clear();
     for (const k of Object.keys(rec.s.facts.orphans)) delete rec.s.facts.orphans[k];
-    for (const k of Object.keys(rec.s.facts.trailingSpaces)) delete rec.s.facts.trailingSpaces[k];
     rec.s.factDeps.orphans = {};
-    rec.s.factDeps.trailingSpaces = {};
     syncCompilers(rec);
   }
   return fullName(v);

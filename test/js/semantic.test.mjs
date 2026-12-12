@@ -339,7 +339,7 @@ test("lazy per-query factsCheck checks only touched tables, calls setFacts, and 
   setTableNamer(async list => list.map(x => `${x.workspaceName}.${x.itemName}.${x.schema}.${x.table}`));
   const bim = JSON.stringify({ model: {
     tables: [
-      { name: "fct", columns: [{ name: "cust_id", dataType: "int64" }, { name: "prod_id", dataType: "int64" }, { name: "amt", dataType: "double" }],
+      { name: "fct", columns: [{ name: "cust_id", dataType: "int64" }, { name: "prod_id", dataType: "int64" }, { name: "note", dataType: "string" }, { name: "amt", dataType: "double" }],
         measures: [{ name: "Total", expression: "SUM(fct[amt])" }],
         partitions: [{ mode: "directLake", source: { type: "entity", schemaName: "dbo", entityName: "fct", expressionSource: "lh" } }] },
       { name: "dim_cust", columns: [{ name: "cust_id", dataType: "int64" }, { name: "Region", dataType: "string" }],
@@ -367,16 +367,21 @@ test("lazy per-query factsCheck checks only touched tables, calls setFacts, and 
       return { rows: [Object.fromEntries(cols.map(c => [c, false]))], fields: cols.map(name => ({ name })) };
     };
 
-    // Metadata queries run zero factsChecks.
+    // Metadata queries run zero checks.
     await statement("SHOW SEMANTIC METRICS IN ws.lazy_m_semanticmodel", bundle, { run, snapshots });
-    assert.equal(ran.length, 0, "SHOW SEMANTIC METRICS skips factsCheck");
+    assert.equal(ran.length, 0, "SHOW SEMANTIC METRICS skips orphanCheck");
 
-    // First query touches fct + dim_cust ONLY: dim_prod must not appear in factsCheck SQL.
+    // Fact-only query touches only fct (0 relationships): zero checks run (never scans string columns!).
+    await statement("SELECT AGG(Total) FROM ws.lazy_m_semanticmodel", bundle, { run, snapshots });
+    assert.equal(ran.length, 0, "fact-only query runs zero orphan/string checks");
+
+    // First query touching fct + dim_cust checks ONLY r_cust (no dim_prod, no 32764 string scans, no ROW_NUMBER sample).
     const qCust = "SELECT dim_cust.Region, AGG(Total) FROM ws.lazy_m_semanticmodel GROUP BY ALL";
     const s1 = await statement(qCust, bundle, { run, snapshots });
     assert.equal(ran.length, 1);
     assert.match(ran[0], /dim_cust/);
     assert.doesNotMatch(ran[0], /dim_prod/, "untouched dim_prod is not scanned");
+    assert.doesNotMatch(ran[0], /32764|ROW_NUMBER/i, "no string-length scans or orphanSample ROW_NUMBER scans");
     assert.doesNotMatch(s1.compiled, /IS NULL/i, "no-orphan fact eliminates blank-row scaffolding");
 
     // Repeated query at same snapshot runs zero factsChecks.
