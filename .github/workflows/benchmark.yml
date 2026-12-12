@@ -1,0 +1,101 @@
+name: Benchmarks
+
+# Runs real-scale SQLBI Contoso V2 Parquet queries end-to-end through OneLake Studio's
+# semantic layer (page/semantic.js + vendored dax-sql) and native DuckDB (@duckdb/node-api),
+# measuring plain vs cold (lazy orphanCheck + 2-stage key probes + tableRows) vs warm,
+# verifying exact row equality, and failing if prep or query times exceed hard budgets.
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'page/semantic.js'
+      - 'core/vendored.js'
+      - 'core/lake/onelaketable.js'
+      - 'core/engine/**'
+      - 'scripts/benchmark.mjs'
+      - '.github/workflows/benchmark.yml'
+  pull_request:
+    paths:
+      - 'page/semantic.js'
+      - 'core/vendored.js'
+      - 'core/lake/onelaketable.js'
+      - 'core/engine/**'
+      - 'scripts/benchmark.mjs'
+      - '.github/workflows/benchmark.yml'
+  workflow_dispatch:
+    inputs:
+      size:
+        description: "Contoso V2 Parquet dataset size"
+        type: choice
+        default: "10m"
+        options:
+          - "10m"
+          - "1m"
+          - "100k"
+      max_query_ms:
+        description: "Fail if any single query (prep + exec) exceeds this (ms)"
+        default: "15000"
+      max_prep_ms:
+        description: "Fail if any query's cold prep (orphanCheck + probes) exceeds this (ms)"
+        default: "3000"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: benchmarks-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  contoso:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 30
+    env:
+      SIZE: ${{ inputs.size || '1m' }}
+      MAX_QUERY_MS: ${{ inputs.max_query_ms || '15000' }}
+      MAX_PREP_MS: ${{ inputs.max_prep_ms || '3000' }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: package-lock.json
+      - run: npm ci --no-audit --no-fund
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: vendor
+          key: vendor-${{ hashFiles('scripts/vendor.mjs', 'scripts/fetch-retry.mjs', 'core/vendored.js') }}
+      - run: node scripts/vendor.mjs
+      - name: SQLBI Contoso V2 Parquet (cached)
+        id: data
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: ${{ runner.temp }}/sqlbi-${{ env.SIZE }}
+          key: sqlbi-contoso-v2-parquet-${{ env.SIZE }}-v1
+      - name: Download SQLBI Contoso V2 Parquet
+        if: steps.data.outputs.cache-hit != 'true'
+        run: |
+          mkdir -p "$RUNNER_TEMP/sqlbi-$SIZE"
+          if [ "$SIZE" = "10m" ]; then
+            URL="https://github.com/sql-bi/Contoso-Data-Generator-V2-Data/releases/download/ready-to-use-data/parquet-10m.7z"
+          else
+            URL="https://github.com/sql-bi/Contoso-Data-Generator-V2-Data/releases/download/ready-to-use-data-2024/parquet-${SIZE}.7z"
+          fi
+          curl -fsSL "$URL" -o "$RUNNER_TEMP/sqlbi.7z"
+          7z x "$RUNNER_TEMP/sqlbi.7z" -o"$RUNNER_TEMP/sqlbi-$SIZE" -y >/dev/null
+          rm -f "$RUNNER_TEMP/sqlbi.7z"
+      - name: Run Contoso V2 benchmark through OneLake Studio semantic layer
+        run: |
+          node scripts/benchmark.mjs \
+            --parquet-dir "$RUNNER_TEMP/sqlbi-$SIZE" \
+            --size "$SIZE" \
+            --max-query-ms "$MAX_QUERY_MS" \
+            --max-prep-ms "$MAX_PREP_MS" \
+            --report "$RUNNER_TEMP/benchmark-contoso-${SIZE}.json"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        if: always()
+        with:
+          name: benchmark-contoso-${{ env.SIZE }}
+          path: ${{ runner.temp }}/benchmark-contoso-${{ env.SIZE }}.json
