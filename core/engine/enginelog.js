@@ -17,20 +17,27 @@ const SQL_MAX = 64 * 1024;           // the catalog's listing can be megabytes o
 
 const unescape = s => s.replace(/\\([\s\S])/g, '$1');
 
+// Read one field of DuckDB's printed Quack log struct (quoted or unquoted, followed by either
+// another field such as DuckDB 2.0.1's 'client_address' or the closing '}').
+function structField(m, name) {
+  const q = new RegExp(`'${name}': '((?:\\\\[\\s\\S]|[^'])*)'(?:,\\s*'[a-z_]+':|\\}$)`).exec(m);
+  if (q) return unescape(q[1]);
+  const u = new RegExp(`'${name}': ([^,}]+)(?:,\\s*'[a-z_]+':|\\}$)`).exec(m);
+  return u && u[1] !== 'NULL' ? u[1] : null;
+}
+
 /** One row of DuckDB's Quack log, or null when it isn't one. Its text is a struct, printed. */
 function parseRequest(message) {
   const m = String(message);
   const type = /^\{'message_type': (\w+)/.exec(m);
   if (!type) return null;
-  const sql = /'query': '([\s\S]*?)', 'server': /.exec(m);
-  const error = /'error': '([\s\S]*)'\}$/.exec(m);
   return {
     type: type[1],
     conn: (/'quack_connection_id': '?(\w*)/.exec(m) || [])[1] || '',
-    sql: sql ? unescape(sql[1]) : null,
+    sql: structField(m, 'query'),
     ms: Number((/'duration_ms': (\d+)/.exec(m) || [])[1] || 0),
     response: (/'response_type': (\w+)/.exec(m) || [])[1] || null,
-    error: error ? unescape(error[1]) : null,
+    error: structField(m, 'error'),
   };
 }
 

@@ -663,9 +663,12 @@ function createRemote({ onGone = () => {}, ...cfg }) {
       return {
         run: sql => again(x => c.run(x), sql).catch(clean).finally(done),
         runAndReadAll: sql => again(x => c.runAndReadAll(x), sql).catch(clean).finally(done),
-        // A stream holds its attach until its connection closes: rows are still coming through it.
+        // A stream holds its attach until its connection closes. Uses c.run() (direct query, no
+        // prepare step) because DuckDB 2.0.1's quack extension executes rN.query(...) twice when
+        // prepared+streamed (once at bind with client_query_id=NULL, once at execute), doubling
+        // query work and failing DDL (CREATE VIEW / CREATE TEMP TABLE) with "already exists".
         async stream(sql) {
-          const r = await again(x => c.stream(x), sql).catch(clean);
+          const r = await again(x => c.run(x), sql).catch(clean);
           return {
             deduplicatedColumnNames: () => r.deduplicatedColumnNames(),
             columnType: i => r.columnType(i),

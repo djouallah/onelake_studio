@@ -126,3 +126,18 @@ test("a semantic model's query is logged as written and as compiled, apart again
   assert.ok(ran.endsWith(`*/\n${compiled}`));
 });
 
+test("Quack log structs parse error and stopped status with or without DuckDB 2.0.1 trailing fields", () => {
+  const { parseRequest, statementOf } = require("../../core/engine/enginelog.js");
+  const err201 = "{'message_type': PREPARE_REQUEST, 'quack_connection_id': ABC, 'query': 'SELECT * FROM no_such_table\n/*onelake:w1:1*/', 'server': NULL, 'duration_ms': 12, 'response_type': ERROR_RESPONSE, 'error': 'Catalog Error: Table with name no_such_table does not exist!\nDid you mean \\'pg_tables\\'?', 'client_address': 127.0.0.1}";
+  const stErr = statementOf(parseRequest(err201));
+  assert.equal(stErr.status, "error");
+  assert.match(stErr.error, /no_such_table/);
+  assert.match(stErr.error, /'pg_tables'/);
+
+  const stop201 = "{'message_type': PREPARE_REQUEST, 'quack_connection_id': ABC, 'query': 'SELECT 1\n/*onelake:w1:2*/', 'server': NULL, 'duration_ms': 50, 'response_type': ERROR_RESPONSE, 'error': 'INTERRUPT Error: Interrupted!', 'client_address': 127.0.0.1}";
+  assert.equal(statementOf(parseRequest(stop201)).status, "stopped");
+
+  const ok200 = "{'message_type': PREPARE_REQUEST, 'quack_connection_id': ABC, 'query': 'SELECT 1\n/*onelake:w1:3*/', 'server': NULL, 'duration_ms': 3, 'response_type': PREPARE_RESPONSE, 'error': NULL}";
+  assert.deepEqual(statementOf(parseRequest(ok200)), { conn: "ABC", window: "w1", ms: 3, sql: "SELECT 1", status: "ok", error: null });
+});
+

@@ -83,6 +83,9 @@ OneLake names a table `workspace.lakehouse.schema.table`, and DuckDB's names hav
 - **An `ATTACH`'s `TOKEN` shows in `duckdb_databases()`.** Named secrets are used instead.
 - **A listener can stop while the process lives.** On "Could not connect to server" or "Invalid connection id", the
   server listens again on the same port and every window attaches again.
+- **Preparing a `rN.query(...)` statement on DuckDB 2.0.1 runs the remote query twice** (once at bind with
+  `client_query_id = NULL`, once at execute), doubling work and failing DDL with "already exists". Client streams use
+  direct `run()` (`duckdb_query`) instead of `stream()` (`duckdb_prepare` + `duckdb_execute_prepared_streaming`).
 - **The client takes its proxy from the environment.** `http_proxy` is set to `''` for the local connection.
 
 ## Lake, DuckLake, Iceberg
