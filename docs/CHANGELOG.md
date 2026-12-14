@@ -5,9 +5,13 @@
 ### Changed
 
 - **DuckDB upgraded to `v2.0.1`** (`@duckdb/node-api` `2.0.1-r.1` and bundled `v2.0.1` extensions).
-- **dax-sql updated to latest `stable` (`cc308f5`) with engine optimizations learned from `dax-sql-duckdb`:**
-  - Faster compilation and better DuckDB 2.0 codegen (production Substrait check gated off, leaner CTE materialization
-    and scalar inlining, Ossie `0.3.0.dev0` `nonportable_dialects` and window expressions).
+- **dax-sql updated to `0.4.0` from npm** with engine optimizations learned from `dax-sql-duckdb`:
+  - Adds dax-sql's relational `rollup` pass (rolling up coarser `DISTINCT`/`GROUP BY` from finer groupings, FD join
+    deferral, cumulative `COUNT(DISTINCT)` collapse, and grand-total/Pareto rewrites), leaner DuckDB 2.0 CTE
+    materialization and dimension-leaf text sort-key lifting, and production Substrait check gated off.
+  - Syncs Apache Ossie `0.3.0.dev0` support (`TableSource` `{ kind: 'table', identifier }` objects, `nonportable_dialects`
+    with opaque `OSSIE_SQL_2026` entries, ISO 8601 `DAYOFWEEK`, Monday-start `DATE_TRUNC('week')` and
+    `DATEDIFF(week, ...)`, `TIMESTAMP_NTZ`, `GREATEST`/`LEAST` NULL propagation, and window expressions).
   - **Zero-scan `tableRows` hints:** DuckLake's `ducklake_table_stats` feeds live row counts alongside snapshots
     (`lake.tableMeta`), letting dax-sql skip counterproductive fact pre-aggregation and near-fact-grain CTEs.
   - **Lazy per-query `orphanCheck` and `setFacts()` invalidation:** relationship orphan checks now run via

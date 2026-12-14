@@ -466,3 +466,98 @@ test("2-stage key probes push small dimension keys onto fact scans, skip huge/fa
     dropView(["onelake", "ws", "probe_m_semanticmodel"]);
   }
 });
+
+test("Ossie 0.3.0.dev0 structured TableSource, OSSIE_SQL_2026 functions, and opaque nonportable_dialects (dax-sql 0.4.0)", async () => {
+  const { bimOf, lakehousesOf, defineView, dropView, statement, setTableNamer } = await import("../../page/semantic.js");
+  const yaml = [
+    "version: 0.3.0.dev0",
+    "name: structured",
+    "datasets:",
+    "  - name: sales",
+    "    source:",
+    "      kind: table",
+    "      identifier: [lake, dbo, sales]",
+    "    fields:",
+    "      - name: order_ts",
+    "        datatype: DateTime",
+    "        expression:",
+    "          sql: order_ts",
+    "      - name: amt",
+    "        datatype: Float",
+    "        expression:",
+    "          sql: amt",
+    "      - name: week_start",
+    "        datatype: Date",
+    "        expression:",
+    "          sql: DATE_TRUNC('week', order_ts)",
+    "      - name: iso_dow",
+    "        datatype: Integer",
+    "        expression:",
+    "          sql: EXTRACT(DAYOFWEEK FROM order_ts)",
+    "      - name: non_neg",
+    "        datatype: Float",
+    "        expression:",
+    "          sql: GREATEST(amt, 0)",
+    "    metrics:",
+    "      - name: total_non_neg",
+    "        expression:",
+    "          sql: SUM(non_neg)",
+    "      - name: opaque_sql",
+    "        expression:",
+    "          nonportable_dialects:",
+    "            - dialect: OSSIE_SQL_2026",
+    "              expression: SUM(amt)",
+    "",
+  ].join("\n");
+  const bim = bimOf("structured.ossie.yaml", yaml);
+  assert.deepEqual(lakehousesOf(bim, "ws"), [{ workspaceName: "ws", itemName: "lake" }]);
+  assert.deepEqual(bim.skipped.map(s => s.name), ["opaque_sql"], "OSSIE_SQL_2026 in nonportable_dialects is opaque (apache/ossie#868)");
+
+  setTableNamer(async list => list.map(x => `${x.workspaceName}.${x.itemName}.${x.schema}.${x.table}`));
+  await defineView("structured_m", "structured.ossie.yaml", yaml, "replace", bundle, "ws");
+  try {
+    const res = await statement("SELECT sales.week_start, sales.iso_dow, AGG(total_non_neg) FROM ws.structured_m_semanticmodel GROUP BY ALL", bundle);
+    assert.match(res.compiled, /ws\.lake\.dbo\.sales/i);
+  } finally {
+    dropView(["onelake", "ws", "structured_m_semanticmodel"]);
+  }
+});
+
+test("rollup pass rolls up grand-total share from a single fact scan with tableRows and lazy orphanCheck (dax-sql 0.4.0)", async () => {
+  const { defineView, dropView, statement, setTableNamer } = await import("../../page/semantic.js");
+  setTableNamer(async list => list.map(x => `ws.lh.${x.schema}.${x.table}`));
+  const bim = JSON.stringify({ model: {
+    tables: [
+      { name: "fct", columns: [{ name: "cust_id", dataType: "int64" }, { name: "amt", dataType: "double" }],
+        measures: [
+          { name: "Total", expression: "SUM(fct[amt])" },
+          { name: "Share", expression: "DIVIDE([Total], CALCULATE([Total], ALL('dim_cust')))" },
+        ],
+        partitions: [{ mode: "directLake", source: { type: "entity", schemaName: "dbo", entityName: "fct", expressionSource: "lh" } }] },
+      { name: "dim_cust", columns: [{ name: "cust_id", dataType: "int64", isKey: true }, { name: "Region", dataType: "string" }],
+        partitions: [{ mode: "directLake", source: { type: "entity", schemaName: "dbo", entityName: "dim_cust", expressionSource: "lh" } }] },
+    ],
+    expressions: [{ name: "lh", kind: "m", expression: 'let Source = AzureStorage.DataLake("https://onelake.dfs.fabric.microsoft.com/11111111-1111-1111-1111-111111111111/22222222-2222-2222-2222-222222222222") in Source' }],
+    relationships: [{ name: "r_cust", fromTable: "fct", fromColumn: "cust_id", toTable: "dim_cust", toColumn: "cust_id" }],
+  } });
+  await defineView("rollup_m", "rollup_m.bim", bim, "replace", bundle, "ws");
+  try {
+    const snaps = { "ws.lh.dbo.fct": { snap: 1, rows: 1_000_000 }, "ws.lh.dbo.dim_cust": { snap: 1, rows: 500 } };
+    const snapshots = async names => names.map(n => snaps[n] ?? null);
+    let checks = 0;
+    const run = async sql => {
+      checks++;
+      const cols = [...sql.matchAll(/AS\s+"([^"]+)"/g)].map(m => m[1]);
+      return { rows: [Object.fromEntries(cols.map(c => [c, false]))], fields: cols.map(name => ({ name })) };
+    };
+    const q = "SELECT dim_cust.Region, AGG(Total) AS total, AGG(Share) AS share FROM ws.rollup_m_semanticmodel GROUP BY ALL";
+    const s1 = await statement(q, bundle, { run, snapshots });
+    assert.equal(checks, 1, "lazy orphanCheck runs once on cold query");
+    assert.equal((s1.compiled.match(/ws\.lh\.dbo\.fct/gi) || []).length, 1, "fact table is scanned once; grand total rolls up from the grouped CTE");
+    const s2 = await statement(q, bundle, { run, snapshots });
+    assert.equal(checks, 1, "cached snapshot runs zero follow-up checks");
+    assert.equal(s2.compiled, s1.compiled);
+  } finally {
+    dropView(["onelake", "ws", "rollup_m_semanticmodel"]);
+  }
+});
