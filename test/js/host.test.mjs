@@ -241,3 +241,16 @@ test("Publish: a page names a semantic view of a lakehouse, and is told what Fab
   await assert.rejects(methods["fabric.publishView"]({ workspace: "ws", item: "data.Lakehouse", view: "../x" }), /needs a semantic view/);
   await assert.rejects(createHostMethods({ onelake: {}, engine: {} })["fabric.publishView"]({ workspace: "ws", item: "i", view: "v" }), /not available here/);
 });
+
+test("engineIdleMs setting: defaults to 5 minutes, 0 disables, custom values honoured", () => {
+  const { createSettings } = require("../../core/settings.js");
+  let idleMinutes = undefined;
+  const settings = createSettings((k, d) => (k === "engineIdleMinutes" && idleMinutes !== undefined ? idleMinutes : d));
+  assert.equal(settings.engineIdleMs(), 5 * 60 * 1000);
+  idleMinutes = 0;
+  assert.equal(settings.engineIdleMs(), 0);
+  idleMinutes = 2.5;
+  assert.equal(settings.engineIdleMs(), 150_000);
+  idleMinutes = -1;
+  assert.equal(settings.engineIdleMs(), 5 * 60 * 1000);
+});

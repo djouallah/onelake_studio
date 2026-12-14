@@ -22,7 +22,7 @@ const { existsSync } = require('node:fs');
 const { randomBytes } = require('node:crypto');
 const fsp = require('node:fs/promises');
 const { quoteIdent, sqlStr, tableRefs } = require('../core/sql');
-const { openPanel, setPanelTitle, nameActiveTab, closePanel, revealPanel, revealTab, panelOpen, postToPanel, postLive, panelSettings } = require('./panel');
+const { openPanel, setPanelTitle, nameActiveTab, closePanel, revealPanel, revealTab, panelOpen, onTabsChanged, postToPanel, postLive, panelSettings } = require('./panel');
 const { createDiagLog, outputLogOf } = require('../core/diaglog');
 const { createConnectivity, probeOf } = require('../core/onelake/connectivity');
 const { useConnectivity } = require('../core/onelake/http');
@@ -407,7 +407,7 @@ async function activateInner(context) {
       showOffline: reason => showOffline(reason),
       warmIfWanted: () => warmIfWanted(),
     },
-    closePanel, closeAllTabs,
+    closePanel, closeAllTabs, hasTabs: () => panelOpen(),
     post: message => postLive(message),
     notify: (...a) => vscode.window.showInformationMessage(...a),
     warn: (...a) => vscode.window.showWarningMessage(...a),
@@ -421,6 +421,7 @@ async function activateInner(context) {
   });
   theCore = core;
   ({ engines, onelake, semviews, rebindStore, keepOffline, openSqlModel, nameModelTables, saveQuery } = core);
+  context.subscriptions.push({ dispose: onTabsChanged(() => engines.touchIdle()) });
   const { fabric, sqlTables, syncWorker, favorites, accountTurn, sessionChanged, setSignedIn } = core;
   const { queriesFolder, listQueries, queryPath } = core.queries;
   const { modelKey, cachedModel, unsupportedModels, unsupportedNote, fetchModel, completionNames, cachedNotebook, notebookEdited, fetchNotebook } = core.models;
@@ -1562,6 +1563,9 @@ async function activateInner(context) {
           if (pick === remove) { await moved; await removeDir(old); }
         }
       }
+      if (e.affectsConfiguration('onelakeStudio.engineIdleMinutes')) {
+        engines.touchIdle();
+      }
       if (e.affectsConfiguration('onelakeStudio.tableOpensOn') ||
           e.affectsConfiguration('onelakeStudio.gridThousandsSeparator') ||
           e.affectsConfiguration('onelakeStudio.selectTopRows') ||
@@ -1577,7 +1581,10 @@ async function activateInner(context) {
 // A window leaves the engine to the others, and it stops a minute after the last one goes.
 async function deactivate() {
   stopReadLog();
-  if (engines) for (const f of engines.catalogFiles.values()) f.close();
+  if (engines) {
+    engines.clearIdleTimer();
+    for (const f of engines.catalogFiles.values()) f.close();
+  }
   // The engine holds a native database handle and a temp directory; closing it is what
   // releases both.
   if (!engines) return;

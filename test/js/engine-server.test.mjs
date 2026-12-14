@@ -611,6 +611,23 @@ test("stop ends the server for every window, and with no window left it goes by 
   await c.close();
   await sleep(2500);
   assert.match(two.log(), /stopping: no window left/);
+
+  // Idle release ({ idle: true }): stays up while another window is still connected, and exits right away
+  // (skipping the 60s reload grace window) once the last window steps down idle.
+  const three = await setup(t, { key: "idle-fast", idleMs: 60_000 });
+  const d = three.open(), e = three.open();
+  await d.call("query", ["SELECT 1"]);
+  await e.call("query", ["SELECT 2"]);
+  await d.close({ stop: false, idle: true });
+  assert.deepEqual((await e.call("query", ["SELECT 3 AS still"])).rows, [{ still: 3 }], "other window stays up");
+  assert.equal(three.gone.length, 0);
+  const t0 = Date.now();
+  await e.close({ stop: false, idle: true });
+  assert.ok(Date.now() - t0 < 15_000, "last idle window stops server without waiting 60s reload grace");
+  assert.match(three.log(), /stopping: idle/);
+  // Next window starts a fresh server cleanly.
+  const f = three.open();
+  assert.deepEqual((await f.call("query", ["SELECT 4 AS fresh"])).rows, [{ fresh: 4 }]);
 });
 
 test("the server says whether anyone is at work, from any window, a table being kept aside", async t => {
@@ -825,4 +842,101 @@ test("a watchdog calls a check that never answers stuck, once, and one that answ
   working();
   assert.equal(busy, 0, "never called stuck");
   assert.ok(asked >= 1, "asked each time the misses add up");
+});
+
+test("engines.js idle shutdown: keeps running with open tabs or active work, steps down after engineIdleMinutes with no tabs", async () => {
+  const { createSettings } = require("../../core/settings.js");
+  const { createEngines } = require("../../core/engine/engines.js");
+
+  let idleMinutes = 5;
+  const settings = createSettings((k, d) => (k === "engineIdleMinutes" ? idleMinutes : d));
+  let clock = 1_000_000;
+  let tabsOpen = true;
+  let engineBusy = false;
+  let lakeStatsVal = { busy: 0, queued: 0 };
+  const closedWith = [], warnings = [], logs = [];
+  let onActivity = () => {};
+  let created = 0;
+
+  const engines = createEngines({
+    extensionDir: root,
+    storageDir: root,
+    production: false,
+    secrets: { get: async () => undefined, store: async () => {} },
+    settings,
+    httpProxy: () => "",
+    engineCallbacks: () => ({}),
+    logBoot: () => {},
+    logCatalog: () => {},
+    closePanel: () => {},
+    closeAllTabs: () => {},
+    warn: m => warnings.push(m),
+    showError: () => {},
+    onStoreCleared: () => {},
+    hasTabs: () => tabsOpen,
+    now: () => clock,
+    log: l => logs.push(l),
+    createEngine: opts => {
+      created++;
+      onActivity = opts.onActivity;
+      return {
+        busy: () => engineBusy,
+        lakeStats: async () => lakeStatsVal,
+        close: async o => { closedWith.push(o); },
+      };
+    },
+  });
+
+  engines.setCacheAccount("acct");
+  const eng1 = engines.ensureEngine();
+  assert.equal(created, 1);
+
+  // While any tab is open, even an hour later the engine stays alive.
+  clock += 60 * 60 * 1000;
+  assert.equal(await engines.releaseIfIdle(), false);
+  assert.equal(engines.current(), eng1);
+
+  // Last tab closes: countdown starts from THAT moment (not an hour earlier).
+  tabsOpen = false;
+  engines.touchIdle();
+  clock += 4 * 60 * 1000;
+  assert.equal(await engines.releaseIfIdle(), false, "only 4 minutes since last tab closed");
+  assert.equal(engines.current(), eng1);
+
+  // Activity without a tab (e.g. CLI query) resets the 5-minute countdown.
+  onActivity();
+  clock += 4 * 60 * 1000;
+  assert.equal(await engines.releaseIfIdle(), false, "4 minutes since CLI activity");
+
+  // Past 5 minutes, but query still running -> defers.
+  clock += 2 * 60 * 1000;
+  engineBusy = true;
+  assert.equal(await engines.releaseIfIdle(), false, "deferred while query is running");
+  assert.equal(engines.current(), eng1);
+
+  // Query finishes, but server Parquet download still queued -> defers.
+  engineBusy = false;
+  lakeStatsVal = { busy: 1, queued: 0 };
+  assert.equal(await engines.releaseIfIdle(), false, "deferred while cache download is active");
+  assert.equal(engines.current(), eng1);
+
+  // Setting 0 disables idle shutdown.
+  lakeStatsVal = { busy: 0, queued: 0 };
+  idleMinutes = 0;
+  assert.equal(await engines.releaseIfIdle(), false, "0 disables idle shutdown");
+  assert.equal(engines.current(), eng1);
+
+  // Re-enabled and truly idle -> steps down cleanly with { stop: false, idle: true } and no warning toast.
+  idleMinutes = 5;
+  assert.equal(await engines.releaseIfIdle(), true);
+  assert.equal(engines.current(), null);
+  assert.deepEqual(closedWith, [{ stop: false, idle: true }]);
+  assert.deepEqual(warnings, [], "stepping down on idle shows no warning toast");
+  assert.ok(logs.some(l => /idle/.test(l)));
+
+  // Next use starts a fresh engine cleanly.
+  const eng2 = engines.ensureEngine();
+  assert.equal(created, 2);
+  assert.equal(engines.current(), eng2);
+  engines.clearIdleTimer();
 });

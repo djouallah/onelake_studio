@@ -88,7 +88,7 @@ const accountTurn = serialized(body => body());
  */
 function createCore({
   signIn, connectivity, settings, readLog, extensionDir, storageDir, production, serverTag = '', servesCommandLine = true, memento, secrets, httpProxy,
-  readmePath, pageDir, build, editorVersion, outputLog, windowLog, view, closePanel, closeAllTabs, post,
+  readmePath, pageDir, build, editorVersion, outputLog, windowLog, view, closePanel, closeAllTabs, hasTabs = () => false, post,
   notify, warn, showError, reloadWindow = null, setContext, onAccountChange, subscribe, log, mark,
 }) {
   const { getSession, hostToken, fabricToken, forgetToken, signedOutByChoice, accountKey, queryAccountOf,
@@ -152,7 +152,7 @@ function createCore({
 
   const engines = createEngines({
     extensionDir, storageDir, production, serverTag, secrets, settings, httpProxy,
-    engineCallbacks, logBoot, logCatalog, closePanel, closeAllTabs, warn, showError, reloadWindow,
+    engineCallbacks, logBoot, logCatalog, closePanel, closeAllTabs, hasTabs, warn, showError, reloadWindow,
     onStoreCleared: () => onStoreCleared(),
     log,
   });

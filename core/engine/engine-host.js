@@ -230,7 +230,7 @@ function createEngineHost({ extensionDir, onLog = () => {}, onCatalog = () => {}
                             resolveLakehouse = null, onWritten = () => {},
                             catalogTables = null, offlineReason = () => null, checkConnectivity = null, tableWritesAllowed = () => true, dropAllowed = () => false,
                             copyAllowed = () => true,
-                            onRowsRead = () => {}, onFileRead = () => {}, onTablesUsed = () => {}, serve = null, remote = null } = {}) {
+                            onRowsRead = () => {}, onFileRead = () => {}, onTablesUsed = () => {}, onActivity = () => {}, serve = null, remote = null } = {}) {
   let instance = null;
   let served = null;            // serve: the address Quack answers on
   // The connection for the host's OWN statements — the secret, extension loading. Page
@@ -246,6 +246,22 @@ function createEngineHost({ extensionDir, onLog = () => {}, onCatalog = () => {}
   const timers = [];
   const every = (fn, ms) => { const t = setInterval(fn, ms); t.unref(); timers.push(t); };
   const inFlight = new Set();
+  // User/CLI/export/download operations (`activeOps`, which also reset the idle timer) vs background sync work
+  // (`backgroundOps`, which blocks idle shutdown only while running and never resets the idle timer).
+  let activeOps = 0;
+  let backgroundOps = 0;
+  const noteActivity = () => { try { onActivity(); } catch (_) {} };
+  async function trackActivity(fn) {
+    activeOps++;
+    noteActivity();
+    try { return await fn(); }
+    finally { activeOps--; noteActivity(); }
+  }
+  async function trackBackground(fn) {
+    backgroundOps++;
+    try { return await fn(); }
+    finally { backgroundOps--; }
+  }
 
   // The token the storage secret was built from. A DuckDB secret holds its token BY
   // VALUE, so when VS Code hands back a different one the secret is reissued.
@@ -1107,8 +1123,10 @@ function createEngineHost({ extensionDir, onLog = () => {}, onCatalog = () => {}
   // Everything a first SHOW ALL TABLES would otherwise wait for, done ahead of it. Not a page
   // method. Reads only the host's cache: no token, no request to OneLake.
   async function warm() {
-    await init();
-    await syncCatalog();
+    return trackActivity(async () => {
+      await init();
+      await syncCatalog();
+    });
   }
 
   // Every table a statement names by its SQL name, so a saved query, or one typed from scratch,
@@ -1772,7 +1790,7 @@ function createEngineHost({ extensionDir, onLog = () => {}, onCatalog = () => {}
     if (!Object.hasOwn(table, method)) throw new Error(`unknown engine method: ${method}`);
     if (!Array.isArray(args)) throw new Error(`engine method ${method}: args must be an array`);
     const token = authToken;
-    try { return await table[method](...args, emit); }
+    try { return await trackActivity(() => table[method](...args, emit)); }
     catch (e) { throw scrub(e, authToken || token); }
   }
   const call = (method, args, emit) => callOn(methods, method, args, emit);
@@ -1859,7 +1877,7 @@ function createEngineHost({ extensionDir, onLog = () => {}, onCatalog = () => {}
     return lake.map(l => (l && meta[l] != null ? { snap: Number(meta[l].snap), rows: meta[l].rows == null ? null : Number(meta[l].rows) } : null));
   }
   // On this window's token, as a statement is: the server's secret may hold one that expired since its last statement.
-  const syncLakeTable = which => init().then(() => withAuthRetry(() => (remote ? instance.lakeSync(which) : lakeSync(which))));
+  const syncLakeTable = which => trackBackground(() => init().then(() => withAuthRetry(() => (remote ? instance.lakeSync(which) : lakeSync(which)))));
   // serve: the OneLake token a window sends, over the control pipe.
   // With it, the OneLake places that window reads: a server started since has none of them.
   const setStorageToken = (token, scopes = []) => init().then(() => admin(() => {
@@ -1889,44 +1907,47 @@ function createEngineHost({ extensionDir, onLog = () => {}, onCatalog = () => {}
   // stops (only its own: another agent's goes on). `mark` goes in front of what runs, for Logs to show.
   // `namespace` holds the USE of the statements it runs in turn, { value }, as a tab's does.
   async function agentQuery(sql, { signal, fresh = false, used = true, mark = '', namespace = null } = {}) {
-    const token = authToken;
-    const mine = new Set();
-    const owner = {
-      add(c) { agentLive.add(c); mine.add(c); },
-      delete(c) { agentLive.delete(c); mine.delete(c); },
+    const run = async () => {
+      const token = authToken;
+      const mine = new Set();
+      const owner = {
+        add(c) { agentLive.add(c); mine.add(c); },
+        delete(c) { agentLive.delete(c); mine.delete(c); },
+      };
+      const stop = () => { for (const c of mine) { try { c.interrupt(); } catch (_) {} } };
+      if (signal) signal.addEventListener('abort', stop, { once: true });
+      try {
+        const asked = useOf(sql);
+        if (asked) {
+          await init();
+          const next = await namespaceOf(asked);
+          if (namespace) namespace.value = next;
+          return await runAll(useAnswer(next), owner);
+        }
+        const ns = namespace ? namespace.value : null;
+        if (!readsOnly(sql)) {
+          if (!ns) writeOf(sql);
+          await init();
+          if (signal && signal.aborted) throw new Error('nobody is waiting for this any more');
+          const statement = await namespaced(sql, ns, owner, { write: true });
+          writeOf(statement);
+          return await runWrite(statement, { owner });
+        }
+        assertReads(sql);
+        await init();
+        const statement = mark + await namespaced(await checkedRead(sql, serialize), ns, owner);
+        let asOf = null;
+        const res = await withAuthRetry(() => withTables(statement, stmt => {
+          if (signal && signal.aborted) throw new Error('nobody is waiting for this any more');
+          return runAll(stmt, owner);
+        }, undefined, { fresh, used, seen: at => { asOf = at; }, signal }));
+        return { ...res, asOf };
+      } catch (e) { throw scrub(e, authToken || token); }
+      finally {
+        if (signal) signal.removeEventListener('abort', stop);
+      }
     };
-    const stop = () => { for (const c of mine) { try { c.interrupt(); } catch (_) {} } };
-    if (signal) signal.addEventListener('abort', stop, { once: true });
-    try {
-      const asked = useOf(sql);
-      if (asked) {
-        await init();
-        const next = await namespaceOf(asked);
-        if (namespace) namespace.value = next;
-        return await runAll(useAnswer(next), owner);
-      }
-      const ns = namespace ? namespace.value : null;
-      if (!readsOnly(sql)) {
-        if (!ns) writeOf(sql);
-        await init();
-        if (signal && signal.aborted) throw new Error('nobody is waiting for this any more');
-        const run = await namespaced(sql, ns, owner, { write: true });
-        writeOf(run);
-        return await runWrite(run, { owner });
-      }
-      assertReads(sql);
-      await init();
-      const statement = mark + await namespaced(await checkedRead(sql, serialize), ns, owner);
-      let asOf = null;
-      const res = await withAuthRetry(() => withTables(statement, run => {
-        if (signal && signal.aborted) throw new Error('nobody is waiting for this any more');
-        return runAll(run, owner);
-      }, undefined, { fresh, used, seen: at => { asOf = at; }, signal }));
-      return { ...res, asOf };
-    } catch (e) { throw scrub(e, authToken || token); }
-    finally {
-      if (signal) signal.removeEventListener('abort', stop);
-    }
+    return used !== false ? trackActivity(run) : trackBackground(run);
   }
 
   // A table kept, behind everything (syncworker.js, modeldata.js): its DuckLake table synced now, which naming it
@@ -1945,29 +1966,31 @@ function createEngineHost({ extensionDir, onLog = () => {}, onCatalog = () => {}
    * with no files (nothing was ever written to it). A stop leaves what came down here.
    */
   async function keepWhole(name, { signal } = {}) {
-    await keepTable(name, { signal });
-    await init();
-    if (!capabilities.lake) throw new Error('this engine has no lake to keep tables in');
-    const [ref] = tableRefs(`SELECT * FROM ${name}`);
-    if (!ref || !resolveTable) throw new Error(`${name} does not name a OneLake table`);
-    const r = await resolveTable(ref, {});
-    if (!r) throw new Error(`${name} does not name a OneLake table`);
-    if (r.emptySql != null || (!r.deltaTable && !r.metadataLocation)) return null;
-    const { name: lake } = await lakeOf({ deltaTable: r.deltaTable || null, metadataLocation: r.metadataLocation || null, check: true });
-    if (!lake) throw new Error(`${name} is not in the lake yet`);
-    const stop = () => { lakeStop(lake).catch(() => {}); };
-    if (signal) signal.addEventListener('abort', stop, { once: true });
-    try {
-      const got = await lakeFetch(lake);
-      if (signal && signal.aborted) throw Object.assign(new Error('stopped'), { cancelled: true });
-      // Its rows are on this machine now, as a statement reading them would have said: the tree draws it so at once.
-      const location = r.metadataLocation;
-      if (!(got && got.left) && location && !rowsSaid.has(location)) {
-        rowsSaid.add(location);
-        try { onRowsRead(location); } catch (_) {}
-      }
-      return got;
-    } finally { if (signal) signal.removeEventListener('abort', stop); }
+    return trackActivity(async () => {
+      await keepTable(name, { signal });
+      await init();
+      if (!capabilities.lake) throw new Error('this engine has no lake to keep tables in');
+      const [ref] = tableRefs(`SELECT * FROM ${name}`);
+      if (!ref || !resolveTable) throw new Error(`${name} does not name a OneLake table`);
+      const r = await resolveTable(ref, {});
+      if (!r) throw new Error(`${name} does not name a OneLake table`);
+      if (r.emptySql != null || (!r.deltaTable && !r.metadataLocation)) return null;
+      const { name: lake } = await lakeOf({ deltaTable: r.deltaTable || null, metadataLocation: r.metadataLocation || null, check: true });
+      if (!lake) throw new Error(`${name} is not in the lake yet`);
+      const stop = () => { lakeStop(lake).catch(() => {}); };
+      if (signal) signal.addEventListener('abort', stop, { once: true });
+      try {
+        const got = await lakeFetch(lake);
+        if (signal && signal.aborted) throw Object.assign(new Error('stopped'), { cancelled: true });
+        // Its rows are on this machine now, as a statement reading them would have said: the tree draws it so at once.
+        const location = r.metadataLocation;
+        if (!(got && got.left) && location && !rowsSaid.has(location)) {
+          rowsSaid.add(location);
+          try { onRowsRead(location); } catch (_) {}
+        }
+        return got;
+      } finally { if (signal) signal.removeEventListener('abort', stop); }
+    });
   }
 
   // Whether anyone has a statement running on this server, a table being kept aside. Over the control
@@ -1983,7 +2006,8 @@ function createEngineHost({ extensionDir, onLog = () => {}, onCatalog = () => {}
 
   // `stop`: on a shared engine, stop the server too, for every window. Without it this window
   // only leaves, and the server stays for the others and for a reload.
-  async function close({ stop = false } = {}) {
+  // `idle`: this window is stepping down after sitting idle with no tabs open (engine-client.js leave).
+  async function close({ stop = false, idle = false } = {}) {
     closed = true;
     for (const t of timers.splice(0)) clearInterval(t);
     // Whatever is running is stopped first, and waited for: closing an instance under a live query is
@@ -1994,7 +2018,7 @@ function createEngineHost({ extensionDir, onLog = () => {}, onCatalog = () => {}
     await Promise.race([Promise.allSettled([...inFlight]), new Promise(r => { const t = setTimeout(r, 10_000); t.unref(); })]);
     // A boot still in flight finishes (or fails) before its handles are released.
     if (ready) await ready.catch(() => {});
-    if (instance && instance.leave) await instance.leave({ stop }).catch(() => {});
+    if (instance && instance.leave) await instance.leave({ stop, idle }).catch(() => {});
     await adminChain.catch(() => {});
     for (const c of running()) { try { c.closeSync(); } catch (_) {} }
     for (const t of tabs) { try { t.session.close(); } catch (_) {} }
@@ -2034,26 +2058,31 @@ function createEngineHost({ extensionDir, onLog = () => {}, onCatalog = () => {}
   // still cannot COPY.
   const EXPORTS = { parquet: 'FORMAT parquet', csv: 'FORMAT csv, HEADER true', xlsx: 'FORMAT xlsx, HEADER true' };
   async function exportTo(sql, format) {
-    const token = authToken;
-    try {
-      assertReads(sql);
-      if (!EXPORTS[format]) throw new Error(`no export format ${format}`);
-      await init();
-      if (format === 'xlsx' && !capabilities.excel) throw new Error('the excel extension is not loaded in this session');
-      // Strict: it goes inside a COPY of ours, so a read that closes the parenthesis isn't one.
-      const read = await checkedRead(sql, serialize, { strict: true });
-      const file = join(tmpDir, `export_${tmpName()}.${format}`).replace(/\\/g, '/');
-      await withAuthRetry(() => withTables(read, statement => {
-        // With its comments gone: `SELECT 1; -- note` ends with no ';' to cut, inside the COPY's
-        // parenthesis. The paren on a line of its own all the same.
-        const run = withoutComments(statement);
-        return withConn(c => c.run(`COPY (${run}\n) TO ${sqlStr(file)} (${EXPORTS[format]})`), agentLive);
-      }));
-      return file;
-    } catch (e) { throw scrub(e, authToken || token); }
+    return trackActivity(async () => {
+      const token = authToken;
+      try {
+        assertReads(sql);
+        if (!EXPORTS[format]) throw new Error(`no export format ${format}`);
+        await init();
+        if (format === 'xlsx' && !capabilities.excel) throw new Error('the excel extension is not loaded in this session');
+        // Strict: it goes inside a COPY of ours, so a read that closes the parenthesis isn't one.
+        const read = await checkedRead(sql, serialize, { strict: true });
+        const file = join(tmpDir, `export_${tmpName()}.${format}`).replace(/\\/g, '/');
+        await withAuthRetry(() => withTables(read, statement => {
+          // With its comments gone: `SELECT 1; -- note` ends with no ';' to cut, inside the COPY's
+          // parenthesis. The paren on a line of its own all the same.
+          const run = withoutComments(statement);
+          return withConn(c => c.run(`COPY (${run}\n) TO ${sqlStr(file)} (${EXPORTS[format]})`), agentLive);
+        }));
+        return file;
+      } catch (e) { throw scrub(e, authToken || token); }
+    });
   }
 
-  const api = { call, close, copyToTemp, exportTo, agentQuery, keepTable, othersRunning, catalogChanged, warm, maxRows, forTab, boot, stats,
+  const busy = () => inFlight.size > 0 || lakeSyncs.size > 0 || activeOps > 0 || backgroundOps > 0;
+  const isUp = () => !!instance;
+
+  const api = { call, close, busy, isUp, copyToTemp, exportTo, agentQuery, keepTable, othersRunning, catalogChanged, warm, maxRows, forTab, boot, stats,
                 readLog, emptyLog, relisten, setStorageToken, allowStorage: allowStorageHere, lakeTable, lakeName, lakeSync: syncLakeTable, lakeTables, lakeLocal, lakeSnapshots, lakeTableMeta, tableSnapshots, tableMeta, lakeStats, lakeFetch, lakeStop, keepWhole, logs, health,
                 icebergAttach: ({ warehouse }) => iceAttach(warehouse), icebergDetach: ({ name }) => iceDetach(name),
                 deltaAttach: ({ folder }) => deltaAttach(folder), deltaDetach: ({ name }) => deltaDetach(name) };

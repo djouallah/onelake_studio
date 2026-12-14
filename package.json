@@ -743,6 +743,14 @@
             "scope": "machine",
             "order": 4,
             "markdownDescription": "How much of what the engine ran is kept for **Logs**, in GB, per account. It holds your SQL and its errors. Past this the oldest go. `0` keeps none. Applies the next time the engine starts."
+          },
+          "onelakeStudio.engineIdleMinutes": {
+            "type": "number",
+            "default": 5,
+            "minimum": 0,
+            "scope": "machine",
+            "order": 5,
+            "markdownDescription": "Minutes of inactivity with no OneLake Studio tabs open before the DuckDB server stops to free memory. `0` keeps it running for as long as the window is open. Applies at once."
           }
         }
       },

@@ -40,7 +40,14 @@ function createSettings(read) {
   // more than a result may keep.
   const selectTopRows = () => Math.min(maxResultRows(), Math.max(1, Math.floor(Number(read('selectTopRows', 1000)) || 1000)));
 
-  return { read, catalogTtlMs, tableTtlMs, keepLimitBytes, diskCacheBytes, keepsDiskCache, maxResultRows, selectTopRows };
+  // Minutes of inactivity with no OneLake Studio tab open before the DuckDB server stops to free
+  // memory (0 keeps it running for as long as the window is open).
+  function engineIdleMs() {
+    const min = read('engineIdleMinutes', 5);
+    return Number.isFinite(min) && min >= 0 ? Math.round(min * 60 * 1000) : 5 * 60 * 1000;
+  }
+
+  return { read, catalogTtlMs, tableTtlMs, keepLimitBytes, diskCacheBytes, keepsDiskCache, maxResultRows, selectTopRows, engineIdleMs };
 }
 
 module.exports = { createSettings };

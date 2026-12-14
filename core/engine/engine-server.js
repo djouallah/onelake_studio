@@ -86,6 +86,7 @@ async function main({ token, pipe, options, logFile, idleMs = 60_000, logsFile =
   async function shutdown(why) {
     if (stopping) return;
     stopping = true;
+    clearTimeout(idle);
     log(`stopping: ${why}`);
     server.close();
     // No engine.close(): closing an instance blocks until its statements are done, and a client's
@@ -97,9 +98,11 @@ async function main({ token, pipe, options, logFile, idleMs = 60_000, logsFile =
     // held a stopped server up, the lake with it, until it was killed by hand.
     process.kill(process.pid, 'SIGKILL');
   }
-  function watchIdle() {
+  function watchIdle(immediate = false) {
     clearTimeout(idle);
-    idle = clients.size ? null : setTimeout(() => shutdown('no window left'), idleMs);
+    if (stopping || clients.size) { idle = null; return; }
+    if (immediate) { shutdown('idle'); return; }
+    idle = setTimeout(() => shutdown('no window left'), idleMs);
   }
 
   // Whatever a window left running.
@@ -136,9 +139,15 @@ async function main({ token, pipe, options, logFile, idleMs = 60_000, logsFile =
   }
 
   // What a window asks over the pipe rather than Quack: nothing here is in Quack's log, the token above all.
-  async function answer(msg) {
+  async function answer(msg, who) {
     // A window asking whether this process is there: answered by its loop, whatever DuckDB is doing.
     if (msg.ping) return true;
+    // A window stepping down after sitting idle with no tabs open: when no other client is left, skip
+    // the reload grace window and stop right away once the reply is flushed.
+    if (msg.idle) {
+      if (who) who.idle = true;
+      return { stopping: clients.size <= 1 };
+    }
     await booted;
     const scopes = Array.isArray(msg.storageScopes) ? msg.storageScopes.map(String) : [];
     if (msg.storageToken) { await engine.setStorageToken(String(msg.storageToken), scopes); return true; }
@@ -181,9 +190,10 @@ async function main({ token, pipe, options, logFile, idleMs = 60_000, logsFile =
     sock.on('close', () => {
       clearTimeout(hello);
       if (!who) return;
+      const leftIdle = !!who.idle;
       clients.delete(who);
-      reap(who.window).catch(e => log(`could not cancel a window's queries: ${e.message}`));
-      watchIdle();
+      if (!stopping) reap(who.window).catch(e => log(`could not cancel a window's queries: ${e.message}`));
+      watchIdle(leftIdle);
     });
     sock.on('data', lineReader(line => {
       if (sock.destroyed) return;
@@ -203,8 +213,15 @@ async function main({ token, pipe, options, logFile, idleMs = 60_000, logsFile =
         shutdown('a window asked');
       } else if (msg.id != null) {
         // Answered by id: these finish in any order.
-        answer(msg).then(value => ({ value }), e => ({ error: (e && e.message) || String(e) }))
-          .then(reply => tell({ id: msg.id, ...reply }));
+        answer(msg, who).then(value => ({ value }), e => ({ error: (e && e.message) || String(e) }))
+          .then(reply => {
+            if (msg.idle && reply.value && reply.value.stopping) {
+              if (!sock.destroyed) sock.write(`${JSON.stringify({ id: msg.id, ...reply })}\n`, () => shutdown('idle'));
+              else shutdown('idle');
+            } else {
+              tell({ id: msg.id, ...reply });
+            }
+          });
       }
     }, { maxLine: () => (who ? MAX_LINE : MAX_HELLO), onTooLong: () => drop('a line too long') }));
   });

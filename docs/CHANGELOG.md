@@ -2,6 +2,13 @@
 
 ## 0.3.4
 
+### Added
+
+- **Idle DuckDB server shutdown (`onelakeStudio.engineIdleMinutes`, default `5`):** when no OneLake Studio tab is open
+  and no query, CLI command or cache download has run for 5 minutes, the window steps down and stops the DuckDB server
+  (if no other window or Keep-offline job is connected) to free memory, restarting transparently on the next click or
+  query. Open tabs keep the server running; set to `0` to disable.
+
 ### Changed
 
 - **DuckDB upgraded to `v2.0.1`** (`@duckdb/node-api` `2.0.1-r.1` and bundled `v2.0.1` extensions).

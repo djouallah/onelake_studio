@@ -123,13 +123,20 @@ function wireEngine(panel, engine, methods = {}) {
 let opening = null;
 // How many times every tab was closed: one being built meanwhile doesn't survive that.
 let closes = 0;
+const tabListeners = new Set();
+const notifyTabs = () => { for (const fn of tabListeners) try { fn(panelOpen()); } catch (_) {} };
+function onTabsChanged(fn) {
+  tabListeners.add(fn);
+  return () => { tabListeners.delete(fn); };
+}
 
 function openPanel(context, opts = {}) {
   if (active && !opts.newTab) { revealPanel(); return Promise.resolve(active.panel); }
   // Quick clicks on two things are two tabs: the second waits for the first's.
   if (opening && opts.newTab) return opening.catch(() => {}).then(() => openPanel(context, opts));
   if (!opening) {
-    opening = openPanelUncontended(context, opts).finally(() => { opening = null; });
+    opening = openPanelUncontended(context, opts).finally(() => { opening = null; notifyTabs(); });
+    notifyTabs();
   }
   return opening;
 }
@@ -234,6 +241,7 @@ async function openPanelUncontended(context, { onOpened, onBoot, onBootFailed, e
   panel.onDidDispose(() => {
     tabs.delete(tab);
     if (active === tab) active = [...tabs].pop() || null;
+    notifyTabs();
     // A query still scanning for a tab that no longer exists is pure cost — CPU, and a
     // OneLake read that nobody will see.
     if (tabEngine) tabEngine.call('cancel').catch(() => {}).finally(() => tabEngine.dispose());
@@ -241,6 +249,7 @@ async function openPanelUncontended(context, { onOpened, onBoot, onBootFailed, e
   }, null, disposables);
   tabs.add(tab);
   active = tab;
+  notifyTabs();
   return panel;
 }
 
@@ -265,8 +274,8 @@ function revealPanel() {
   return true;
 }
 
-// Whether there is a panel to put a name in.
-const panelOpen = () => tabs.size > 0;
+// Whether there is a panel to put a name in (including one currently being opened).
+const panelOpen = () => tabs.size > 0 || !!opening;
 
 // The tab opened on `key`, brought forward where it is, and the tab a click lands in. False: none.
 function revealTab(key) {
@@ -277,4 +286,4 @@ function revealTab(key) {
   return true;
 }
 
-module.exports = { openPanel, setPanelTitle, nameActiveTab, closePanel, revealPanel, revealTab, panelOpen, postToPanel, postLive, panelSettings };
+module.exports = { openPanel, setPanelTitle, nameActiveTab, closePanel, revealPanel, revealTab, panelOpen, onTabsChanged, postToPanel, postLive, panelSettings };

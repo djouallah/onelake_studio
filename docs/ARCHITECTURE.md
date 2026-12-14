@@ -226,7 +226,11 @@ every window is a client of it over DuckDB's Quack protocol ([`core/engine/engin
 
 - **One per account and install.** The first window that needs it starts it. A rebuild replaces it. A window
   that leaves cancels its statements, and with no window left the server waits a minute, so a reload finds
-  it warm, then exits. If it dies, its tabs close and the next click starts it again. **Sign Out**, **Switch
+  it warm, then exits. A window with no OneLake Studio tab open also steps down after `engineIdleMinutes` of
+  inactivity (default 5 minutes, `0` disables), deferring while any query, CLI command or cache download is
+  still running; if no other window or background Keep-offline job is connected, the server stops right away
+  to free memory and starts up again on the next click or query. While any tab is open the server stays up.
+  If it dies unexpectedly, its tabs close and the next click starts it again. **Sign Out**, **Switch
   Microsoft Account**, a restart and **Clear Cached OneLake Data** stop it for every window, and their tabs close.
 - **What is shared:** one memory budget, the blocks read, in memory, and the lake.
 - **Tabs:** each runs its own statements, and its Stop reaches only those, including one still opening its tables:
@@ -935,6 +939,7 @@ offline in full, the tree draws the table as read at once, and neither waits for
 | `onelakeStudio.engineThreads` | 0 | How many threads DuckDB may use. `0` is every core. |
 | `onelakeStudio.engineSpillMaxGB` | 0 | How much a query bigger than memory may spill to the temp folder. `0` is DuckDB's default. |
 | `onelakeStudio.logMaxGB` | 1 | How much of what the engine ran is kept for **Logs**, per account. `0` keeps none. |
+| `onelakeStudio.engineIdleMinutes` | 5 | Minutes of inactivity with no OneLake Studio tabs open before the DuckDB server stops to free memory. `0` keeps it running while the window is open. Applies at once. |
 | `onelakeStudio.selectTopRows` | 1000 | How many rows **Select Top Rows** asks for. |
 | `onelakeStudio.maxResultRows` | 200,000 | The most rows of one result a tab and the command line keep, from 1,000 to 1,000,000. Past it, rows are only counted. |
 | `onelakeStudio.tableOpensOn` | `stats` | What clicking a table shows first: `stats` or `data`. |

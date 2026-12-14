@@ -735,25 +735,36 @@ function createRemote({ onGone = () => {}, ...cfg }) {
       // slipped past the listing is cancelled by the server when the socket goes.
       //
       // `stop` ends the server for every window: Sign Out, a restart, Clear Cached OneLake Data.
-      // It waits for the server to go, since what follows may delete the files it holds open.
-      async leave({ stop = false } = {}) {
+      // `idle` tells the server this window is stepping down after sitting idle with no tabs open:
+      // if no other window is connected, the server stops immediately instead of waiting for reload grace.
+      // When stopping, waits for the server process to go so files it holds open (the lake) are free.
+      async leave({ stop = false, idle = false } = {}) {
         unwatch();
         closing = true;
         const ids = await listTagged(`${window}:`).catch(() => []);
         if (ids.length && !await cancelNow(ids).catch(() => true)) {
           await cancelNow(await listTagged(`${window}:`).catch(() => [])).catch(() => {});
         }
+        let idleStopping = false;
+        if (idle && !stop && !sock.destroyed) {
+          const res = await Promise.race([ask({ idle: true }).catch(() => null), sleep(1_000).then(() => null)]);
+          idleStopping = !!(res && res.stopping);
+        }
         await new Promise(resolve => {
           // A server asked to stop that is still there after 5 s is ended: what follows may need what it holds.
           const timer = setTimeout(() => {
-            if (stop) { try { if (state.pid) process.kill(state.pid); } catch (_) {} }
+            if (stop || idleStopping) { try { if (state.pid) process.kill(state.pid); } catch (_) {} }
             resolve();
-          }, stop ? 5_000 : 1_000);
+          }, stop || idleStopping ? 5_000 : 1_000);
           sock.once('close', () => { clearTimeout(timer); resolve(); });
           if (stop) sock.write(`${JSON.stringify({ stop: true })}\n`);
-          else sock.destroy();
+          else if (!idleStopping) sock.destroy();
         });
         sock.destroy();
+        if (idleStopping && state.pid) {
+          const alive = () => { try { process.kill(state.pid, 0); return true; } catch (e) { return e.code === 'EPERM'; } };
+          for (const until = Date.now() + 5_000; alive() && Date.now() < until;) await sleep(50);
+        }
       },
       closeSync() {
         unwatch();

@@ -27,7 +27,8 @@ const { createLogFile, logFileOf } = require('../logfile');
  * @param {(line: string) => void} o.log
  */
 function createEngines({ extensionDir, storageDir, production, serverTag = '', secrets, settings, httpProxy, engineCallbacks, logBoot, logCatalog,
-                         closePanel, closeAllTabs, warn, showError, reloadWindow = null, onStoreCleared, log }) {
+                         closePanel, closeAllTabs, warn, showError, reloadWindow = null, onStoreCleared, hasTabs = () => false,
+                         createEngine = null, now = Date.now, log }) {
   // This install's version: a server of an older install that holds the lake is replaced by this one's.
   const version = (() => {
     try { return String(JSON.parse(readFileSync(join(extensionDir, 'package.json'), 'utf8')).version || ''); } catch (_) { return ''; }
@@ -188,7 +189,7 @@ function createEngines({ extensionDir, storageDir, production, serverTag = '', s
   };
   function sharedEngineRemote(options) {
     const server = sharedEngineServer(fileCacheAccount);
-    return remoteOf({
+    const join = remoteOf({
       ...server, options,
       onGone: () => {
         // Its views and the models the tabs defined went with it, so the tabs do too.
@@ -198,6 +199,54 @@ function createEngines({ extensionDir, storageDir, production, serverTag = '', s
         else warn('OneLake Studio: the engine stopped, so its tabs closed. Opening a table starts it again.');
       },
     });
+    return async () => {
+      if (idleLeaving) await idleLeaving;
+      return join();
+    };
+  }
+
+  // Idle shutdown: when no OneLake Studio tab is open and no query/download has run for
+  // `engineIdleMinutes` (default 5m; 0 disables), this window leaves the server cleanly with
+  // `idle: true`. If no other window or background Keep-offline job is connected, the server
+  // terminates right away to free DuckDB's RAM and starts up again transparently on next use.
+  let idleTimer = null, lastActive = 0, idleLeaving = null;
+  const idleMsOf = () => (settings && typeof settings.engineIdleMs === 'function' ? settings.engineIdleMs() : 5 * 60 * 1000);
+  function clearIdleTimer() {
+    if (idleTimer) { clearTimeout(idleTimer); idleTimer = null; }
+  }
+  function scheduleIdle(delayMs = null) {
+    clearIdleTimer();
+    if (!engine || resetting || hasTabs()) return;
+    const wait = idleMsOf();
+    if (!(wait > 0)) return;
+    const ms = delayMs != null ? Math.max(0, delayMs) : Math.max(0, wait - (now() - lastActive));
+    idleTimer = setTimeout(() => { idleTimer = null; releaseIfIdle().catch(() => {}); }, ms);
+    if (idleTimer.unref) idleTimer.unref();
+  }
+  function touchIdle() {
+    lastActive = now();
+    scheduleIdle();
+  }
+  async function releaseIfIdle() {
+    clearIdleTimer();
+    const target = engine;
+    if (!target || resetting || hasTabs()) return false;
+    const wait = idleMsOf();
+    if (!(wait > 0)) return false;
+    if (target.busy && target.busy()) { scheduleIdle(Math.min(wait, 30_000)); return false; }
+    if (now() - lastActive < wait) { scheduleIdle(); return false; }
+    // Don't interrupt background Parquet cache downloads still running on the server.
+    const st = target.lakeStats && (!target.isUp || target.isUp()) ? await target.lakeStats().catch(() => null) : null;
+    if (engine !== target || resetting || hasTabs()) return false;
+    if (target.busy && target.busy()) { scheduleIdle(Math.min(wait, 30_000)); return false; }
+    if (now() - lastActive < wait) { scheduleIdle(); return false; }
+    if (st && (st.busy > 0 || st.queued > 0)) { scheduleIdle(Math.min(wait, 30_000)); return false; }
+    engine = null;
+    log(`engine idle for ${Math.round((now() - lastActive) / 1000)}s with no tabs open — stopping it`);
+    const leaving = target.close({ stop: false, idle: true }).catch(() => {});
+    idleLeaving = leaving.finally(() => { if (idleLeaving === leaving) idleLeaving = null; });
+    await idleLeaving;
+    return true;
   }
 
   // What the engine reads when it boots: here, or in the shared engine's process.
@@ -276,20 +325,22 @@ function createEngines({ extensionDir, storageDir, production, serverTag = '', s
       closeAllTabs();
       old.close({ stop: true }).catch(() => {});
     }
-    if (engine) return engine;
+    if (engine) { touchIdle(); return engine; }
     try {
       engineAccount = fileCacheAccount;
       fileCacheRoot = fileCacheRootFor();
-      const { createEngineHost } = require('./engine-host');
+      const make = createEngine || require('./engine-host').createEngineHost;
       if (readme) lastReadme = readme;
       const booting = engineBootOptions(fileCacheAccount, readme);
-      engine = createEngineHost({
+      engine = make({
         ...booting,
         ...engineCallbacks(),
         remote: sharedEngineRemote(booting),
         onLog: logBoot,
         onCatalog: logCatalog,
+        onActivity: () => touchIdle(),
       });
+      touchIdle();
     } catch (e) {
       log(`native DuckDB unavailable: ${e.message}`);
       showError(
@@ -305,11 +356,13 @@ function createEngines({ extensionDir, storageDir, production, serverTag = '', s
   // a few seconds. On the shared engine that means stopping the server, unless it has gone already.
   let resetting = 0;
   async function resetEngine({ stop = true } = {}) {
+    clearIdleTimer();
     resetting++;
     try {
       const e = engine;
       engine = null;
       if (e) await e.close({ stop }).catch(() => {});
+      if (idleLeaving) await idleLeaving;
       // Sign Out and Clear Cached stop what's reading too: it holds the token, and those files.
       if (stop) await closeBackgroundEngine({ stop: true });
       // A window with only the tree open isn't joined to the server, and another window may have one.
@@ -325,6 +378,7 @@ function createEngines({ extensionDir, storageDir, production, serverTag = '', s
     current: () => engine,
     resetting: () => resetting,
     ensureEngine, resetEngine, backgroundEngine, closeBackgroundEngine,
+    touchIdle, releaseIfIdle, clearIdleTimer,
     sharedEngineServer, catalogFileFor, catalogFiles, importKept,
     fileCacheRootFor, fileCacheDirFor, modelsFolder,
     cacheRoot: () => fileCacheRoot,
