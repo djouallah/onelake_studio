@@ -1,5 +1,16 @@
 # Changelog
 
+## Unreleased
+
+### Changed
+
+- **dax-sql updated to `0.5.0` from npm:**
+  - Tied values rank as in Power BI: the one brand that sold on a day could rank 2, its total rounded differently
+    from itself.
+  - A key probe's answer keeps blanks and times read whole.
+  - Faster measures side by side: new and returning customers are counted in one pass, and a total by category and
+    quarter is read off the one by category and date.
+
 ## 0.3.4
 
 ### Added
