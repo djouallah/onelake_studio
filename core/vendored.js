@@ -17,8 +17,9 @@ const PINS = {
   // (ECharts 5 ships no maps). Only that file of the package.
   worldMap: 'echarts@4.9.0',
   // The DAX-to-SQL compiler behind semantic models (semantic.js), from npm.
-  daxSql: 'dax-sql@0.4.0',
+  daxSql: 'dax-sql@454f436',
 };
+const DAX_SQL_FROM = 'gh/djouallah/dax-sql@454f436827077cab368a09c71cf263b7e90d09bf';
 
 // What vendor.mjs fetches for each pin.
 const VENDOR = {
@@ -27,7 +28,7 @@ const VENDOR = {
   // A package's own files, as published (npm/<pkg>@<v>/…): its modules import each other by
   // relative path, so the files the page needs are listed by pattern.
   packages: [
-    { pkg: PINS.daxSql, include: /^\/(src\/.*\.js|formats\/(tmsl|tmdl|model|ossie|ossie-sql)\.js)$/ },
+    { pkg: PINS.daxSql, from: DAX_SQL_FROM, include: /^\/(src\/.*\.js|formats\/(tmsl|tmdl|model|ossie|ossie-sql)\.js)$/ },
   ],
 };
 
