@@ -1108,6 +1108,21 @@ test("a table the lake holds is read as it is, with nothing asked of OneLake, af
   assert.equal(await syncedAt(), before);
   assert.equal((await engine.lakeTable({ deltaTable: local, check: true })).name, first.name);
   assert.equal((await engine.lakeTable({ deltaTable: `${FOLDER}_never`, check: true })).name, null, "never synced here");
+
+  // A table an older version's reader made: offline it is all there is, and online it is made again before it is read.
+  await engine.close();
+  {
+    const lake = await H.openLake({ extensions: ["ducklake"], dir: join(cacheDir, "lake") });
+    try { await lake.c.run("UPDATE system_internal.studio_shape SET reader = 1"); } finally { lake.close(); }
+  }
+  engine = open();
+  await engine.call("query", ["SELECT 1"]);
+  assert.equal((await engine.lakeTable({ deltaTable: local, check: true, offline: true })).name, first.name);
+  assert.equal((await engine.lakeTable({ deltaTable: local, check: true })).name, null);
+  const remade = await engine.lakeTable({ deltaTable: local });
+  assert.notEqual(remade.name, first.name);
+  assert.equal((await engine.agentQuery(`SELECT count(*)::INTEGER AS n FROM lake.main.${remade.name}`)).rows[0].n, 9);
+  assert.equal((await engine.lakeTable({ deltaTable: local, check: true })).name, remade.name, "once");
 });
 
 // --- What the engine is built on that only DuckDB can say: each fails the day DuckDB's answer changes. ---
