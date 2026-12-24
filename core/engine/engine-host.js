@@ -3,9 +3,9 @@
 // engine-host.js — real DuckDB, and a window's way to it
 // =============================================================================
 // DuckDB runs natively in the server's process (engine-server.js, `serve` below), on every core, and
-// a window's engine is this same code joined to it (`remote`). It reads OneLake itself through its `azure` extension, a Delta table with `delta` and an Iceberg table
-// with `iceberg`: snapshot resolution, file filtering, deletes, schema evolution and column mapping are
-// all DuckDB's.
+// a window's engine is this same code joined to it (`remote`). It reads OneLake itself through its `azure` extension, and every
+// Delta or Iceberg table through the lake: a DuckLake table kept from the table's own metadata (onelaketable.js).
+// `delta` and `iceberg` are for writes, and for reading an Iceberg table's manifests.
 //
 // WHAT THE PAGE MAY CALL (call(), from host.js), and nothing else:
 //

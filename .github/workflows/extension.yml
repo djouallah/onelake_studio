@@ -146,7 +146,7 @@ jobs:
       - name: Every lockfile resolves from the public registry
         run: |
           set -euo pipefail
-          for f in package-lock.json; do
+          for f in package-lock.json scripts/vsce/package-lock.json; do
             bad=$(grep -n '"resolved":' "$f" | grep -v '"resolved": "https://registry.npmjs.org/' || true)
             [ -z "$bad" ] || { echo "$f resolves outside registry.npmjs.org:"; echo "$bad" | head -20; exit 1; }
           done
@@ -368,11 +368,12 @@ jobs:
       # vscode:prepublish, which vsce runs as it packages.
       # --target stamps TargetPlatform into the manifest AND names the file
       # onelake-studio-<target>-<version>.vsix, which is the name worth having on the
-      # artifact. The major is pinned: an unpinned npx would let a future vsce 4 change how a
-      # release is built without anyone choosing that. --changelog-path because vsce looks
+      # artifact. --changelog-path because vsce looks
       # for CHANGELOG.md beside package.json, and it lives in docs/.
+      # The vsce release.yml publishes with, from the same lockfile.
+      - run: npm ci --prefix scripts/vsce --ignore-scripts --no-audit --no-fund
       - name: Package
-        run: npx --yes @vscode/vsce@3.9.2 package --target ${{ matrix.target }} --changelog-path docs/CHANGELOG.md
+        run: scripts/vsce/node_modules/.bin/vsce package --target ${{ matrix.target }} --changelog-path docs/CHANGELOG.md
 
       # The only check that cannot lie. Everything above is a claim about node_modules; this
       # reads the artifact that actually ships. A vsix carrying two bindings is 37MB of waste,
@@ -498,7 +499,9 @@ jobs:
           sudo sysctl -w net.ipv4.ip_unprivileged_port_start=443
       - name: The test's driver, as a vsix
         working-directory: test/e2e/driver
-        run: npx --yes @vscode/vsce@3.9.2 package --allow-missing-repository --skip-license --no-dependencies -o "$RUNNER_TEMP/driver.vsix"
+        run: |
+          npm ci --prefix "$GITHUB_WORKSPACE/scripts/vsce" --ignore-scripts --no-audit --no-fund
+          "$GITHUB_WORKSPACE/scripts/vsce/node_modules/.bin/vsce" package --allow-missing-repository --skip-license --no-dependencies -o "$RUNNER_TEMP/driver.vsix"
       - name: Signed out, in headless Chrome
         run: |
           set -euo pipefail

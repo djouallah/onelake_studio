@@ -11,13 +11,21 @@ on:
       - "media/icon.png"
       - "scripts/build-website.mjs"
       - ".github/workflows/pages.yml"
+  # Built, not deployed: a broken link, or an action moved by Dependabot, shows here and not on main.
+  pull_request:
+    paths:
+      - "website/**"
+      - "docs/**"
+      - "media/icon.png"
+      - "scripts/build-website.mjs"
+      - ".github/workflows/pages.yml"
   workflow_dispatch:
 
 permissions:
   contents: read
 
 concurrency:
-  group: pages
+  group: pages-${{ github.event_name == 'pull_request' && github.ref || 'live' }}
   cancel-in-progress: false
 
 jobs:
@@ -37,6 +45,7 @@ jobs:
 
   deploy:
     needs: build
+    if: github.event_name != 'pull_request'
     runs-on: ubuntu-26.04
     permissions:
       pages: write

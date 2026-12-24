@@ -47,6 +47,15 @@ test("the skill's table of exit codes is the code's", () => {
   assert.deepEqual(Object.fromEntries(rows), EXIT);
 });
 
+test("the skill never calls sql read-only: a host that lets read-only commands run unasked would let a write", () => {
+  const about = SKILL.split("\n").filter(l => /^description:|^\| `sql /.test(l));
+  assert.equal(about.length, 2, "its description, and sql's row");
+  for (const line of about) {
+    assert.doesNotMatch(line, /read-only SQL/i);
+    assert.match(line, /write to a lakehouse/);
+  }
+});
+
 test("--help's exit codes are the code's", () => {
   const line = HELP.slice(HELP.indexOf("exit codes:"));
   for (const code of Object.values(EXIT)) assert.match(line, new RegExp(`(^|\\s)${code} `), String(code));

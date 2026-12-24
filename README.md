@@ -4,7 +4,8 @@ Browse and query your Microsoft Fabric data in VS Code, signed in with the Micro
 VS Code already uses.
 
 Fabric is treated as one catalog: tables, files and semantic models (views over tables), each with
-a unique name, queried with SQL. Read only, cache first, and it works offline.
+a unique name, queried with SQL. It reads, and writes to a lakehouse only when you let it. Cache first, and it works
+offline.
 
 ![The OneLake explorer](docs/summary.png)
 
@@ -44,7 +45,7 @@ a unique name, queried with SQL. Read only, cache first, and it works offline.
 
 Needs desktop VS Code 1.101+ on Windows x64, macOS on Apple silicon, or Linux (x64 or arm64).
 
-**What it writes.** SQL reads. It writes a lakehouse's tables only once you turn on *Allow Table Writes*, and
+**What it writes.** SQL writes a lakehouse's tables only once you turn on *Allow Table Writes*, and
 `COPY` writes a file to a lakehouse's `Files/` unless you turn off *Allow Copy to Files*. *Upload Files…* writes
 files from your computer into a lakehouse's `Files/`, and asks first. A semantic view's YAML is saved back to its lakehouse, and Publish makes Fabric's model of it. Opening a semantic
 model keeps it on your machine only.

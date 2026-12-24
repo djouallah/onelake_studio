@@ -44,6 +44,8 @@
 
 ### Changed
 
+- The docs, the agent skill and the SQL box no longer call SQL read-only: it writes to a lakehouse when its settings
+  allow it.
 - Each table already on this machine is made again from its metadata the first time it is read online. Files already
   downloaded are kept.
 

@@ -2,7 +2,7 @@
 
 OneLake Studio is a VS Code extension that makes a whole Microsoft Fabric tenant act as one database,
 queried with SQL. Every table and semantic model has one unique name, so any statement can join across
-items and workspaces with no setup. It runs on your machine, read only and cache first, and an agent
+items and workspaces with no setup. It runs on your machine, cache first, writes only to a lakehouse and only as its settings allow, and an agent
 gets the same access as a person.
 
 ## Read in this order

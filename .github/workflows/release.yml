@@ -71,6 +71,16 @@ jobs:
       actions: read
       id-token: write
     steps:
+      # vsce and all it runs, as its lockfile holds them, with no install script run: this job is signed in to the
+      # Marketplace, and npx would take whatever its dependencies are that day.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          sparse-checkout: scripts/vsce
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
+        with:
+          node-version: 24
+      - run: npm ci --prefix scripts/vsce --ignore-scripts --no-audit --no-fund
+
       # `vsce publish --packagePath` reads the manifest out of each vsix and never runs
       # vscode:prepublish: what goes out is what that run packaged and checked.
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
@@ -106,7 +116,7 @@ jobs:
       # target from its own manifest. --skip-duplicate is the recovery path: with no rollback, a
       # re-run re-sends only what did not land.
       - name: Publish
-        run: npx --yes @vscode/vsce@3.9.2 publish --azure-credential --skip-duplicate --packagePath vsix/*.vsix
+        run: scripts/vsce/node_modules/.bin/vsce publish --azure-credential --skip-duplicate --packagePath vsix/*.vsix
 
   # The GitHub release, with its CHANGELOG notes. After the Marketplace: a release on GitHub means the
   # version is out.

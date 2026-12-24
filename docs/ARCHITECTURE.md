@@ -31,7 +31,7 @@ SHOW ALL TABLES;
 | --- | --- | --- |
 | **One name per object** | A lakehouse table is `<workspace>.<lakehouse>.<schema>.<table>`, another item's `<workspace>.<item>_<kind>.<schema>.<table>`, either by its GUIDs too, and a model is `<workspace>.<model>_semanticmodel`. A file is `'<workspace>.<lakehouse>/Files/<path>'`, or `/Context/` or `/SystemContext/` in place of `/Files/`. | [NAMING.md](NAMING.md), [`core/names.js`](../core/names.js) |
 | **SQL only** | A model is read with `AGG("measure")` in SQL. There is no DAX query. | [`page/semantic.js`](../page/semantic.js) |
-| **Reads, and writes to a lakehouse only** | A statement reads, or writes to a lakehouse: its tables as Iceberg, through its Iceberg catalog, and its `Files/` by `COPY … TO` ([SQL writes](#sql-writes)). Past a tab's own session (its variables and temp tables), SQL writes nothing else, and DuckDB's own plan of each write is checked first. Upload Files… asks first; Save and Publish of a semantic view, and a notebook's Publish, are the clicks themselves. | `assertReads`, `checkedRead`, `writeOf`, `checkPhysical` and `sessionStatementOf` in [`core/sql.js`](../core/sql.js), `runWrite` in [`core/engine/engine-host.js`](../core/engine/engine-host.js) |
+| **Reads, and writes to a lakehouse only** | A statement reads, or writes to a lakehouse: its tables as Iceberg, through its Iceberg catalog, and its `Files/` by `COPY … TO` ([SQL writes](#sql-writes)). Past a tab's own session (its variables and temp tables), SQL writes nothing else, and DuckDB's own plan of each write is checked first. Upload Files… asks first; Save and Publish of a semantic view, and a notebook's Publish, are the clicks themselves. | `assertReads`, `checkedRead`, `writeOf`, `checkPhysical` and `sessionStatementOf` in [`core/sql.js`](../core/sql.js), `runWrite` in [`core/engine/writes.js`](../core/engine/writes.js) |
 | **Cache first** | Every answer from OneLake or Fabric is kept on this machine and served from there first. It is trusted until using it fails, then read again once. | [`core/onelake/onelake.js`](../core/onelake/onelake.js), [`core/onelake/store.js`](../core/onelake/store.js) |
 | **Works offline** | A feature that reads data works from what this machine holds, with no network. What isn't held says so at once, never on a timeout. Only writing to Fabric needs a connection: Upload Files…, a semantic view's Save and Publish, and a notebook's Publish. A notebook's cells read OneLake themselves, so running one needs a connection too. | [`core/onelake/connectivity.js`](../core/onelake/connectivity.js), [`core/onelake/http.js`](../core/onelake/http.js), the lake in [`core/lake/tableservice.js`](../core/lake/tableservice.js) |
 | **The host does the work** | Sign-in, the read-only guard and OneLake's listings, metadata and `Files/` bytes are in the host, and DuckDB's reads are in the server it starts. A tab is a view: it holds no token and makes no network request. | [`core/host.js`](../core/host.js), [`extension/panel.js`](../extension/panel.js), [`core/engine/engine-client.js`](../core/engine/engine-client.js) |
@@ -40,7 +40,8 @@ SHOW ALL TABLES;
 ## Out of scope
 
 - DAX queries (`EVALUATE`).
-- Writing a Delta table, a warehouse or anything outside a lakehouse (but a notebook's Publish); `DROP`; editing data in the grid.
+- Changing a Delta table's rows (it takes `INSERT` only) or dropping one; writing a warehouse or anything outside a
+  lakehouse (but a notebook's Publish); any `DROP` but [`DROP TABLE` and `DROP SCHEMA`](#sql-writes); editing data in the grid.
 - `CREATE` and `DROP SEMANTIC VIEW`: a model exists because Fabric has it, not because SQL made it.
 - ER diagrams for lakehouse tables: they declare no keys.
 - vscode.dev: the engine is a native library, so this needs desktop VS Code.
@@ -208,7 +209,7 @@ The engine is **DuckDB 2.0 running natively in a process of its own** ([The serv
   no signature at all, so in a packaged build no extension is ever fetched, a core one included: one whose shipped
   file is missing or won't load is not there, and the engine doesn't start without one it needs.
 - **What a statement may be:** from a tab or the command line, one read, or an `EXPLAIN` of one, or one of
-  [SQL's writes](#sql-writes) to a lakehouse. Never `EXPORT`, `PRAGMA`, `DROP`, anything that attaches, a Quack
+  [SQL's writes](#sql-writes) to a lakehouse. Never `EXPORT`, `PRAGMA`, any other `DROP`, anything that attaches, a Quack
   function, the log's own switches, a `ducklake_` function, `query()` or `json_execute_serialized_sql()`, a function
   that writes, a write's own catalog, or an Azure URL whose host isn't OneLake's. A view or a macro kept in a DuckDB
   file is held to the same list when the file is attached (`storedFault` in [`core/sql.js`](../core/sql.js)), since
@@ -541,7 +542,7 @@ once and counts, though the answer still comes through the host.
 - **A statement can write** to a lakehouse ([SQL writes](#sql-writes)), with no question asked.
 - **Errors:** the status line says what DuckDB says, and the cursor goes where it says it is.
 - **A tab is one DuckDB session.** Its statements run one at a time on a DuckDB connection of its own (on the
-  shared server, an attach of its own; `tabSession` in [`core/engine/engine-host.js`](../core/engine/engine-host.js)),
+  shared server, an attach of its own; `tabSession` in [`core/engine/tabsession.js`](../core/engine/tabsession.js)),
   so what DuckDB keeps on a connection lasts from one of them to the next, and no other tab sees it:
   `SET VARIABLE year = 2024`, read with `getvariable('year')` or `$year`, and `CREATE TEMP TABLE` / `TEMP VIEW`, with
   `INSERT`, `UPDATE`, `DELETE` and `DROP` on them (`sessionStatementOf` in [`core/sql.js`](../core/sql.js), each held
@@ -735,7 +736,7 @@ from. A tab runs it on the native engine.
 ## SQL writes
 
 A statement in the SQL box or the command line's `sql` can write to a lakehouse, and to nothing else
-([`core/sql.js`](../core/sql.js) `writeOf` and `checkPhysical`, [`core/engine/engine-host.js`](../core/engine/engine-host.js)
+([`core/sql.js`](../core/sql.js) `writeOf` and `checkPhysical`, [`core/engine/writes.js`](../core/engine/writes.js)
 `runWrite`). There is no dialog: running it is the consent, once the settings let it run.
 
 - **The settings** (*Writes*, read at each statement), with nothing sent while the one a statement needs is off:
@@ -779,7 +780,7 @@ A statement in the SQL box or the command line's `sql` can write to a lakehouse,
 - **Each table in its own format.** Which format a table is, the catalog says (`sourceFormat` in
   [`core/names.js`](../core/names.js)): the store's answer first, and a Delta one asked of OneLake again, since an
   Iceberg table has a Delta log beside it that is OneLake's conversion, never to be written (`deltaTarget` in
-  `engine-host.js`). A table that isn't there is made as Iceberg. A Delta table's Iceberg face is read only, so an
+  `writes.js`). A table that isn't there is made as Iceberg. A Delta table's Iceberg face is read only, so an
   `INSERT` into it is written by DuckDB's `delta` extension instead: the table's folder is attached (`TYPE delta`)
   for that one statement under a name of its own (`delta_` and 16 hex digits), and the statement names that
   attach as its table. DuckDB writes the rows' files with the storage secret; the extension's own storage client
@@ -939,6 +940,9 @@ offline in full, the tree draws the table as read at once, and neither waits for
 | Setting | Default | What it does |
 | --- | --- | --- |
 | `onelakeStudio.tenantId` | empty | Directory (tenant) GUID to sign in against. Empty is your home tenant. Set it to reach a tenant you are a guest in. |
+| `onelakeStudio.allowTableWrites` | off | Lets SQL write to a lakehouse's tables and schemas ([SQL writes](#sql-writes)). |
+| `onelakeStudio.allowDropTable` | off | Lets SQL run `DROP TABLE` and `DROP SCHEMA`, with `allowTableWrites` on too. It can't be undone. |
+| `onelakeStudio.allowCopyToFiles` | on | Lets `COPY` write a file to a lakehouse's `Files/`, over one already there. |
 | `onelakeStudio.catalogTtlMinutes` | 5 | How old a listing may be before it is refreshed. The last known answer is always served from disk first. |
 | `onelakeStudio.tableMetadataTtlHours` | 24 | How old a table's Iceberg metadata may be before it is refreshed. **Refresh** on its lakehouse re-reads it at once. |
 | `onelakeStudio.keepUsedTablesGB` | 10 | How big, by their files, the tables statements keep reading may be together for the idle job to sync them to each new snapshot, and how much of them may change in a day. It reads no rows. Never over half of `diskCacheMaxGB`. `0` turns it off, and their metadata is still read every hour. |
@@ -1009,8 +1013,9 @@ holds both). The host's code ships bundled, with `@duckdb/node-api`, as `dist/ex
 | `queries.js` | Saved queries on disk. |
 | `title.js`, `doubleclick.js` | What the sidebar's header and a tab's title say. A double click counting as one click. |
 | `vendored.js` | The one list of pinned third-party code the page runs, dax-sql included. |
-| `crc32.js`, `diskuse.js` | A checksum. How much a folder holds. |
+| `crc32.js`, `diskuse.js`, `savefile.js` | A checksum. How much a folder holds. A Save over a file that changed since it was opened. |
 | `engine/engine-host.js` | The native DuckDB engine: what the server boots, and how a window prepares and runs a statement. |
+| `engine/tabsession.js`, `engine/writes.js` | A tab's own DuckDB session. SQL's writes to a lakehouse. |
 | `engine/engine-server.js`, `engine/engine-client.js`, `engine/enginelog.js` | The server: its process, a window's side of it, and its log. |
 | `engine/engines.js` | The engine this window reads with, the background engine, and the catalog files. |
 | `engine/oldstate.js` | An older version's state file, brought over once. |
@@ -1040,7 +1045,7 @@ holds both). The host's code ships bundled, with `@duckdb/node-api`, as `dist/ex
 | `index.html`, `app.js` | A tab's page. |
 | `data.js`, `host.js`, `vscode-api.js` | Tables and files asked of the host, over the page's side of the channel. |
 | `grid.js`, `chart.js`, `dbview.js`, `docview.js` | The grid, the chart, a database file's view and a document's. |
-| `querytext.js` | The SQL box's statements, error positions and variables. |
+| `querytext.js`, `sqlbox.js`, `results.js` | The SQL box's statements, error positions and variables. What its text is: a draft, a query's or a file's. Which result is on screen, with its SQL. |
 | `paths.js`, `semantic.js` | Names and paths, and semantic views. The command line loads these two as well. |
 | `cdn.js` | Where the pinned third-party code is loaded from. |
 | `explore/` | Explore: Model and Pivot. |
