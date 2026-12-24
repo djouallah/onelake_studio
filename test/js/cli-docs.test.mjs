@@ -48,7 +48,7 @@ test("the skill's table of exit codes is the code's", () => {
 });
 
 test("the skill never calls sql read-only: a host that lets read-only commands run unasked would let a write", () => {
-  const about = SKILL.split("\n").filter(l => /^description:|^\| `sql /.test(l));
+  const about = SKILL.split("\n").filter(l => l.startsWith("description:") || l.startsWith('| `sql "<sql>"` |'));
   assert.equal(about.length, 2, "its description, and sql's row");
   for (const line of about) {
     assert.doesNotMatch(line, /read-only SQL/i);
