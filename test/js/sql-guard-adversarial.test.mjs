@@ -178,6 +178,33 @@ test("a statement cut into its pieces: every piece of a selection is one stateme
   for (const t of texts) assert.doesNotThrow(() => assertReads(t), JSON.stringify(t));
 });
 
+// Every way DuckDB reads as a call of `name`: how the name is quoted, and what is between it and its parenthesis.
+const QUOTED = [n => n, n => `"${n}"`, n => `\`${n}\``, n => n.toUpperCase(), n => `\`${n.toUpperCase()}\``];
+const GAPS = ["", " ", "\n", "\u200b", "\u00a0", "\u2003", "\u3000", "\ufeff", "/* c */", " \u200b-- c\n\u200b"];
+test("a function no statement may call is refused however its name is quoted and spaced, in a read, a write or a file's view", () => {
+  const names = ["write_blob", "write_log", "query", "query_table", "json_execute_serialized_sql", "ducklake_cleanup_old_files", "quack_stop", "truncate_duckdb_logs"];
+  for (const name of names) for (const quoted of QUOTED) for (const gap of GAPS) {
+    const call = `${quoted(name)}${gap}('x')`;
+    for (const s of [`SELECT ${call}`, `SELECT * FROM ${call}`, `PIVOT (SELECT * FROM ${call}) ON a`]) assert.throws(() => assertReads(s), /Not run/, JSON.stringify(s));
+    assert.throws(() => sql.writeOf(`INSERT INTO ws.lh.dbo.t SELECT * FROM ${call}`), /Not run/, JSON.stringify(call));
+    assert.ok(sql.storedFault([{ kind: "view", schema: "main", name: "v", body: `CREATE VIEW v AS SELECT * FROM ${call}` }]), JSON.stringify(call));
+  }
+  for (const lake of ["`lake`", "\"lake\"", "lake"]) for (const gap of GAPS) {
+    assert.throws(() => assertReads(`SELECT * FROM ${lake}${gap}.${gap}\`expire_snapshots\`${gap}()`), /Not run/, JSON.stringify([lake, gap]));
+  }
+  for (const s of ["SELECT `write_blob` FROM t", "SELECT `a``(` FROM `my query`", "SELECT '`write_blob`(' AS note"]) assert.doesNotThrow(() => assertReads(s), s);
+});
+
+test("what DuckDB's parser says is called is refused, wherever in the statement it is and whatever the text looked like", async () => {
+  const parsed = fn => async () => ({ error: false, statements: [{ node: { from_table: { type: "TABLE_FUNCTION", function: fn }, select_list: [{ children: [] }] } }] });
+  for (const fn of [{ function_name: "write_blob" }, { function_name: "ducklake_snapshots" }, { function_name: "QUERY" }, { function_name: "quack_stop" },
+                    { function_name: "expire_snapshots", schema: "lake" }, { function_name: "expire_snapshots", catalog: "lake", schema: "main" },
+                    { function_name: "coalesce", children: [{ function_name: "write_log" }] }]) {
+    await assert.rejects(sql.checkedRead("SELECT 1", parsed(fn)), /Not run/, JSON.stringify(fn));
+  }
+  assert.equal(await sql.checkedRead("SELECT 1", parsed({ function_name: "read_parquet", schema: "", catalog: "" })), "SELECT 1");
+});
+
 // --- names ---
 
 const NAME_PIECES = ["a", "B", "z9", "_", " ", ".", "-", "\"", "\"\"", "`", "'", "$", "é", "日本", "select", "order", "(", ")", ";", "--", "/*", "*/", "\\", "\n", "\t", "%", "#", "@", " ", "Ω"];

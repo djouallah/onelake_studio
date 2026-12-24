@@ -169,6 +169,14 @@ test("what the read-only guard takes as a read or a write, DuckDB's own parser d
     "WITH x AS (SELECT 'x' AS k, 1 AS v) PIVOT x ON k USING sum(v)"])).rows, [{ x: 1 }]);
   await assert.rejects(engine.call("query", ["SELECT * FROM query('SELECT * FROM quack' || '_stop(''quack:127.0.0.1:1'')')"]), /Not run/);
   await assert.rejects(engine.call("query", ["SELECT write_log('forged', level := 'error', log_type := 'Quack')"]), /Not run/);
+  // DuckDB quotes a name in backticks too, takes U+200B for a space, and may read a name's escapes: none of them is a way in.
+  for (const call of ["`write_log`('x')", "write_log\u200b('x')", "`write_log`\u200b('x')", 'U&"write\\005flog"(\'x\')']) {
+    await assert.rejects(engine.call("query", [`SELECT ${call}`]), /Not run/, call);
+  }
+  // And its own parser names a function as this guard looks for it.
+  for (const call of ["SELECT `write_log`('x')", "SELECT * FROM `query`('SELECT 1')", "SELECT 1 WHERE EXISTS (SELECT write_log\u200b('x'))"]) {
+    assert.match(JSON.stringify(await parsed(call)), /"function_name":"(?:write_log|query)"/, call);
+  }
   // Nothing loads after the lockdown, with unsigned extensions allowed for ours.
   assert.deepEqual((await engine.call("query", [
     "SELECT current_setting('autoload_known_extensions') AS a, current_setting('autoinstall_known_extensions') AS b"])).rows, [{ a: false, b: false }]);

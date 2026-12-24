@@ -225,6 +225,14 @@ function oneStatement(sql) {
   return s;
 }
 
+// The spaces DuckDB takes for one and \s may not, U+200B above all.
+const DUCK_SPACES = /[\u00a0\u2000-\u200b\u202f\u205f\u3000\ufeff]/g;
+// Text a function's name is looked for in: strings and comments gone, every quoted name in double quotes whichever
+// it was written in, and every space one that \s knows.
+const callText = sql => scan(String(sql), NAMES).text
+  .replace(/"(?:[^"]|"")*"|`((?:[^`]|``)*)`/g, (whole, ticked) => (ticked === undefined ? whole : `"${ticked.replace(/``/g, '`').replace(/"/g, '""')}"`))
+  .replace(DUCK_SPACES, ' ');
+
 // What no SQL here may call or name, whatever kind of statement it is in: refused with why. A statement's own text
 // is held to this, and so is the text of a view or a macro kept in a database file someone attached (storedFault).
 function refuseCalls(sql) {
@@ -235,7 +243,9 @@ function refuseCalls(sql) {
   // The disk cache's switches and the engine's log are the host's, on a server every tab shares.
   if (/\b(?:enable_logging|disable_logging|truncate_duckdb_logs)\b/i.test(kept)) refuse('the engine\'s own switches are not for statements');
   // Each of these writes from a SELECT. Named as a function, a string's insides being gone, so a value can mention one.
-  const called = scan(String(sql), NAMES).text;
+  const called = callText(sql);
+  // A name spelled in escapes is one no check here can read.
+  if (/\bu&"[^"]*\\/i.test(called)) refuse('a name is written as it is, not in unicode escapes');
   // The lake's own functions write, and one deletes files from a SELECT: here those files are OneLake's. Its
   // metadata, system_internal, is read like any table. Called, not named: ducklake_mart can be a schema.
   if (/\bducklake_\w+"?\s*\(/i.test(called)) refuse('the lake is kept by the engine, not by statements');
@@ -253,6 +263,26 @@ function refuseCalls(sql) {
   for (const [, authority] of kept.matchAll(/\b(?:abfss?|az|azure):\/\/([^/'"\r\n]*)/gi)) {
     const host = authority.slice(authority.lastIndexOf('@') + 1);
     if (host.includes('.') && !ONELAKE_HOST.test(host)) refuse(`${host} is not OneLake`);
+  }
+}
+
+const LAKE_CATALOGS = new Set(['lake', 'system_internal']);
+// The same functions, by the names DuckDB's own parser gives them, however the text spelled them.
+function refuseParsedCalls(parsed) {
+  const left = [parsed];
+  while (left.length) {
+    const node = left.pop();
+    if (!node || typeof node !== 'object') continue;
+    if (typeof node.function_name === 'string') {
+      const name = node.function_name.toLowerCase();
+      const within = [node.catalog, node.schema].map(x => String(x || '').toLowerCase());
+      if (/^quack_|^scan_data_from_quack_client$/.test(name)) refuse('Quack is not for statements');
+      if (/^(?:enable_logging|disable_logging|truncate_duckdb_logs)$/.test(name)) refuse('the engine\'s own switches are not for statements');
+      if (name.startsWith('ducklake_') || within.some(x => LAKE_CATALOGS.has(x))) refuse('the lake is kept by the engine, not by statements');
+      if (/^(?:write_blob|write_log)$/.test(name)) refuse('this function writes');
+      if (/^(?:query|query_table|json_execute_serialized_sql)$/.test(name)) refuse('query() runs what no check here can read');
+    }
+    for (const v of Object.values(node)) if (v && typeof v === 'object') left.push(v);
   }
 }
 
@@ -299,6 +329,7 @@ async function parsedRead(sql, serialize, strict) {
   const parsed = await serialize(sql);
   if (!parsed.error) {
     if (parsed.statements.length !== 1) refuse('runs one statement at a time');
+    refuseParsedCalls(parsed.statements);
     return sql;
   }
   if (!NOT_A_SELECT.test(parsed.error_message)) {
@@ -315,6 +346,7 @@ async function parsedRead(sql, serialize, strict) {
   const kept = withoutComments(sql);
   const nested = await serialize(`SELECT * FROM (${kept}\n)`);
   if (nested.error && !NOT_A_SELECT.test(nested.error_message)) notARead(text.trim());
+  if (!nested.error) refuseParsedCalls(nested.statements);
   return kept;
 }
 
