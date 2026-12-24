@@ -265,6 +265,28 @@ test("Stop reaches a statement still being prepared: it answers at once, and nev
   assert.deepEqual((await engine.call("query", ["SELECT * FROM w.lh.dbo.t"])).rows, [{ a: 1 }]);
 });
 
+test("a command line's write whose caller goes while it is being prepared is never sent", async t => {
+  const extDir = await mkdtemp(join(tmpdir(), "onelake-ext-"));
+  let release;
+  const held = new Promise(r => { release = r; });
+  let asked = 0;
+  const written = [];
+  const engine = createEngineHost({
+    extensionDir: extDir, bundledExtensions: existsSync(BUNDLED) ? BUNDLED : null,
+    resolveLakehouse: async () => { asked++; await held; return { workspace: "w", item: "lh.Lakehouse", warehouse: "w/lh.Lakehouse", scopes: [] }; },
+    onWritten: w => written.push(w),
+  });
+  t.after(async () => { release(); await engine.close(); await rm(extDir, { recursive: true, force: true }).catch(() => {}); });
+  const gone = new AbortController();
+  const running = engine.agentQuery("COPY (SELECT 1 AS a) TO 'w.lh/Files/x.csv'", { signal: gone.signal });
+  running.catch(() => {});
+  while (!asked) await new Promise(r => setTimeout(r, 10));
+  gone.abort();
+  release();
+  await assert.rejects(running, /nobody is waiting|Interrupted/);
+  assert.deepEqual(written, [], "a statement that was sent says what it wrote, whatever came of it");
+});
+
 // With a cache folder the engine keeps OneLake tables in the lake, which needs the ducklake build the bundle has.
 const LAKE_BUILD = join(BUNDLED, "ducklake.duckdb_extension");
 // CI sets NO_SKIP where the bundle was fetched: there, a build that is missing fails these, not skips them.
@@ -1271,8 +1293,13 @@ async function sessionHolds(engine, stop) {
   let stopped = null;
   const running = one.call("query", [stop]).catch(e => { stopped = e; });
   await new Promise(r => setTimeout(r, 1000));
+  // Behind it in the tab's session: Stop is for them too, and none of them runs after it.
+  const behind = ["SELECT 1 AS a", "SET VARIABLE late = 1"].map(s => one.call("query", [s]).then(() => "ran", e => e.cancelled));
+  await new Promise(r => setTimeout(r, 300));
   await one.call("cancel");
   await running;
+  assert.deepEqual(await Promise.all(behind), [true, true], "what waited behind it stopped too");
+  assert.deepEqual(await q(one, "SELECT getvariable('late') AS g"), [{ g: null }]);
   assert.equal(stopped && stopped.cancelled, true);
   assert.equal(stopped.sessionCleared, true, "it said what went with it");
   await assert.rejects(q(one, "SELECT * FROM t"), /t does not exist|Table with name t/);

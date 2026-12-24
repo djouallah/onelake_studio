@@ -16,6 +16,10 @@
     dropped and added again showed its old values.
   - A partition value that is only in the Delta log read as blank. Such a table is now refused.
   - Two tables whose files share a name could read each other's copy on this machine.
+- **A write is never made twice behind your back.** A command line `sql` write that times out before it is sent is now
+  never sent. If VS Code goes away before it answers, the write isn't run again with VS Code closed, and the message
+  says it may have been made.
+- **Stop** also stops the statements waiting behind the one that is running in that tab.
 - A long download goes on when the sign-in token expires part way.
 
 ### Changed

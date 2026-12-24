@@ -170,6 +170,23 @@ test("an extension that goes away mid-answer: exit 3, never a hang", async () =>
   }
 });
 
+test("a write whose answer is lost isn't sent again: once over the pipe, and the message says it may have been made", async () => {
+  let asked = 0;
+  await withServer(sock => { asked++; sock.destroy(); }, async cli => {
+    const r = await cli(["sql", "INSERT INTO w.lh.dbo.t VALUES (1)"]);
+    assert.equal(r.code, EXIT.FAILED, r.stderr);
+    assert.match(r.stderr, /may have been made/);
+    assert.equal(asked, 1);
+    const read = await cli(["sql", "SELECT 1"]);
+    assert.doesNotMatch(read.stderr, /may have been made/);
+  });
+  await withServer(() => {}, async cli => {
+    const r = await cli(["sql", "COPY (SELECT 1) TO 'w.lh/Files/x.csv'", "--timeout", "1"]);
+    assert.equal(r.code, EXIT.TIMEOUT);
+    assert.match(r.stderr, /may have been made/);
+  });
+});
+
 test("a reply that cannot be serialised is a failure, not a client left waiting", async () => {
   await withBridge(async () => ({ out: 1n, err: "", code: 0 }), async ({ cli }) => {
     const r = await cli(["ls"], { limitMs: 30_000 });

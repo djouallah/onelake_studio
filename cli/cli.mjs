@@ -16,7 +16,7 @@ import { existsSync, readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 
 const require = createRequire(import.meta.url);
-const { askBridge, EXIT, failureJson, checkRequest, MAX_REQUEST } = require("./bridge.js");
+const { askBridge, mightWrite, MAY_BE_MADE, EXIT, failureJson, checkRequest, MAX_REQUEST } = require("./bridge.js");
 
 const USAGE = {
   ls: `  ls                                  workspaces
@@ -197,9 +197,17 @@ async function ask() {
     try {
       r = await askBridge(request, undefined, { timeoutMs });
     } catch (e) {
+      // Sent and not answered: what it wrote, if it did, is not known, so it isn't sent again by this either.
+      if (e.code === "NO_EXTENSION" && !e.unsent && mightWrite(request)) {
+        throw Object.assign(new Error(`${e.message}. ${MAY_BE_MADE}`), { code: "UNKNOWN" });
+      }
       if (e.code !== "NO_EXTENSION" || !(alone = standalone())) throw e;
       const stop = new AbortController();
-      r = await withinTimeout(alone.answer(request, { signal: stop.signal }), timeoutMs).catch(x => { stop.abort(); throw x; });
+      r = await withinTimeout(alone.answer(request, { signal: stop.signal }), timeoutMs).catch(x => {
+        stop.abort();
+        if (x.code === "TIMEOUT" && mightWrite(request)) x.message += `. ${MAY_BE_MADE}`;
+        throw x;
+      });
       if (r.code === EXIT.UNAVAILABLE) process.stderr.write(`Sign in with: node "${fileURLToPath(import.meta.url)}" signin\n`);
     }
     if (r.out) process.stdout.write(r.out + "\n");

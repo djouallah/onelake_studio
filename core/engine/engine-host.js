@@ -290,13 +290,18 @@ function createEngineHost({ extensionDir, onLog = () => {}, onCatalog = () => {}
   // Connections cancel() reached. Their failure is a stop, not an error, and says so with
   // a flag the page reads — DuckDB's text for it ("Interrupted!") never said "cancel".
   const interrupted = new WeakSet();
+  // A statement asked for before a Stop (`owner.stops`), or by someone gone since (`owner.gone`), has no connection to
+  // interrupt while it waits for one: it finds out here, before anything of it is sent.
+  const stoppedError = () => Object.assign(new Error('INTERRUPT Error: Interrupted!'), { cancelled: true });
+  const stillWanted = (owner, at) => { if (owner.stops !== at || owner.gone) throw stoppedError(); };
   function withConn(fn, owner = live) {
     if (owner && owner.session) return owner.session.run(fn);
+    const at = owner.stops;
     const run = (async () => {
       if (closed || !instance) throw new Error('the engine was closed');
       const c = await instance.connect();
       owner.add(c);
-      try { return await fn(c); }
+      try { stillWanted(owner, at); return await fn(c); }
       catch (e) {
         if (interrupted.has(c) && e && typeof e === 'object') { try { e.cancelled = true; } catch (_) {} }
         throw e;
@@ -328,14 +333,17 @@ function createEngineHost({ extensionDir, onLog = () => {}, onCatalog = () => {}
         // A statement inside one of its own (a write's EXPLAIN, then the write) is on the same connection already.
         const here = inSession.getStore();
         if (here && here.session === session) return fn(here.conn);
+        const at = owner.stops;
         const go = async () => {
           if (closed || !instance || ended) throw new Error('the engine was closed');
+          // Behind another statement of the tab's when Stop came: it stops too.
+          stillWanted(owner, at);
           if (!open) open = await openSession(session);
           const mine = open;
           const c = await mine.connect();
           owner.add(c);
           let stopped = false;
-          try { return await inSession.run({ session, conn: c }, () => fn(c)); }
+          try { stillWanted(owner, at); return await inSession.run({ session, conn: c }, () => fn(c)); }
           catch (e) {
             if (interrupted.has(c) && e && typeof e === 'object') {
               stopped = true;
@@ -1612,7 +1620,7 @@ function createEngineHost({ extensionDir, onLog = () => {}, onCatalog = () => {}
     let stops = 0;
     const preparing = new Set();
     const aborts = new Set();
-    const stopped = () => Object.assign(new Error('INTERRUPT Error: Interrupted!'), { cancelled: true });
+    const stopped = stoppedError;
     const stoppable = go => new Promise((resolve, reject) => {
       const at = stops;
       const ac = new AbortController();
@@ -1812,6 +1820,7 @@ function createEngineHost({ extensionDir, onLog = () => {}, onCatalog = () => {}
 
       async cancel() {
         stops++;
+        owner.stops = stops;
         for (const reject of preparing) reject(stopped());
         preparing.clear();
         for (const ac of aborts) ac.abort(stopped());
@@ -1958,7 +1967,9 @@ function createEngineHost({ extensionDir, onLog = () => {}, onCatalog = () => {}
       const owner = {
         add(c) { agentLive.add(c); mine.add(c); },
         delete(c) { agentLive.delete(c); mine.delete(c); },
+        get gone() { return !!(signal && signal.aborted); },
       };
+      const wanted = () => { if (signal && signal.aborted) throw new Error('nobody is waiting for this any more'); };
       const stop = () => { for (const c of mine) { try { c.interrupt(); } catch (_) {} } };
       if (signal) signal.addEventListener('abort', stop, { once: true });
       try {
@@ -1976,7 +1987,8 @@ function createEngineHost({ extensionDir, onLog = () => {}, onCatalog = () => {}
           if (signal && signal.aborted) throw new Error('nobody is waiting for this any more');
           const statement = await namespaced(sql, ns, owner, { write: true });
           writeOf(statement);
-          return await runWrite(statement, { owner });
+          // Whoever asked is told it was stopped, or that it may have been made: so once they are gone it is never begun.
+          return await runWrite(statement, { owner, signal, begin: wanted });
         }
         assertReads(sql);
         await init();

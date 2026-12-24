@@ -50,7 +50,7 @@ Branch on the exit code, never on the wording:
 | 2 | `USAGE` | a wrong command, option or argument | fix the call |
 | 3 | `UNAVAILABLE` | Not signed in, or Fabric refused the sign-in | ask the user to run `signin` |
 | 4 | `NOT_CACHED` | not in the cache; offline (no internet, or nobody signed in), `--fresh` and a table or file never read end here too, and `retry` is absent | ask, or add `--fresh` unless offline |
-| 6 | `TIMEOUT` | `--timeout` reached, and the query stopped | narrow it, or give it longer |
+| 6 | `TIMEOUT` | `--timeout` reached, and the query stopped. A write may have been made by then, and the message says so | narrow it, or give it longer. After a write, read what it writes to before running it again |
 
 A failure leaves stdout empty and says why on stderr. What each format gives you:
 

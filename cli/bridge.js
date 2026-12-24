@@ -201,15 +201,20 @@ async function askBridge(request, path, opts = {}) {
   }
 }
 
+// Whether a request can have changed something by the time its answer is lost: SQL with a word that writes in it. A
+// read that only mentions one is taken for a write, which costs a retry and nothing else.
+const mightWrite = ({ args = [] }) => args[0] === 'sql' && /\b(?:insert|update|delete|merge|create|drop|alter|copy)\b/i.test(args.slice(1).join(' '));
+const MAY_BE_MADE = 'The write may have been made: look at what it writes to before you run it again.';
+
 function askAt(request, path, { timeoutMs = 0 } = {}) {
   return new Promise((resolve, reject) => {
     const noExtension = message => Object.assign(new Error(message), { code: 'NO_EXTENSION' });
     // A socket in a folder someone else made is someone else's: nothing is sent to it.
     const unsafe = socketFolder(path);
-    if (unsafe) { reject(noExtension(`OneLake Studio's socket is not safe to use — ${unsafe}`)); return; }
+    if (unsafe) { reject(Object.assign(noExtension(`OneLake Studio's socket is not safe to use — ${unsafe}`), { unsent: true })); return; }
     const sock = net.connect(path);
     const timer = timeoutMs > 0 ? setTimeout(() => {
-      reject(Object.assign(new Error(`no answer in ${timeoutMs / 1000}s — the query is stopped`), { code: 'TIMEOUT' }));
+      reject(Object.assign(new Error(`no answer in ${timeoutMs / 1000}s — ${mightWrite(request) ? `the statement is told to stop. ${MAY_BE_MADE}` : 'the query is stopped'}`), { code: 'TIMEOUT' }));
       sock.destroy();
     }, timeoutMs) : null;
     let buf = '';
@@ -223,7 +228,7 @@ function askAt(request, path, { timeoutMs = 0 } = {}) {
     sock.on('error', e => {
       if (e.code === 'ENOENT' || e.code === 'ECONNREFUSED') {
         // `nobody`: nothing was sent, so the next place the socket can be is asked.
-        reject(Object.assign(noExtension('OneLake Studio is not running — open VS Code with the OneLake Studio extension, signed in.'), { nobody: true }));
+        reject(Object.assign(noExtension('OneLake Studio is not running — open VS Code with the OneLake Studio extension, signed in.'), { nobody: true, unsent: true }));
       } else reject(e);
     });
     // A reset with no 'end' and no 'error' still has to answer, or the caller waits for nothing.
@@ -234,4 +239,4 @@ function askAt(request, path, { timeoutMs = 0 } = {}) {
   });
 }
 
-module.exports = { serveBridge, askBridge, EXIT, exitName, failureJson, COMMANDS, checkRequest, MAX_REQUEST, bridgePath, bridgePaths, socketFolder };
+module.exports = { serveBridge, askBridge, mightWrite, MAY_BE_MADE, EXIT, exitName, failureJson, COMMANDS, checkRequest, MAX_REQUEST, bridgePath, bridgePaths, socketFolder };
