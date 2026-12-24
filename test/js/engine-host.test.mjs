@@ -977,7 +977,7 @@ async function deltaCommit(c, root, version, from, to) {
 
 test("a table the lake holds is read as it is, with nothing asked of OneLake, after a restart too; a sync reads only what is new", { skip: NO_LAKE }, async t => {
   const H = await import("./lake-helpers.mjs");
-  const { syncTable } = require("../../core/lake/onelaketable.js");
+  const { syncTable, refuseTable } = require("../../core/lake/onelaketable.js");
   const extDir = await mkdtemp(join(tmpdir(), "onelake-ext-"));
   const cacheDir = await mkdtemp(join(tmpdir(), "onelake-cache-"));
   const FOLDER = "abfss://ws@onelake.dfs.fabric.microsoft.com/lh.Lakehouse/Tables/dbo/t";
@@ -1032,6 +1032,27 @@ test("a table the lake holds is read as it is, with nothing asked of OneLake, af
   assert.deepEqual([next.added, next.commitsRead, next.version], [2, 2, "2"]);
   assert.equal(await count(), 9);
   assert.deepEqual((await engine.lakeTables()).map(r => [r.name, r.version]).sort(), [[lakeName, "3"], [first.name, "2"]].sort());
+
+  // A table found unreadable is refused before every statement, a restart included, until its metadata moves on.
+  const bad = duckdbPath(join(cacheDir, "src", "bad"));
+  const badName = `t_${createHash("sha256").update(bad.toLowerCase()).digest("hex").slice(0, 24)}`;
+  await engine.close();
+  {
+    const lake = await H.openLake({ extensions: ["ducklake"], dir: join(cacheDir, "lake") });
+    try {
+      await deltaCommit(lake.c, bad, 0, 0, 3);
+      await refuseTable(lake.c, badName, "loc/1", "its copy in the lake reads 9 rows");
+    } finally { lake.close(); }
+  }
+  for (let i = 0; i < 2; i++) {
+    engine = open();
+    for (let again = 0; again < 2; again++) await assert.rejects(engine.lakeTable({ deltaTable: bad, metadataLocation: "loc/1" }), /reads 9 rows/);
+    assert.equal((await engine.lakeTable({ deltaTable: bad, metadataLocation: "loc/1", check: true })).name, null, "and it isn't said to be held");
+    if (i === 0) await engine.close();
+  }
+  const moved = await engine.lakeTable({ deltaTable: bad, metadataLocation: "loc/2" });
+  assert.equal((await engine.agentQuery(`SELECT count(*)::INTEGER AS n FROM lake.main.${moved.name}`)).rows[0].n, 3);
+  assert.equal((await engine.lakeTable({ deltaTable: bad, metadataLocation: "loc/2", check: true })).name, moved.name);
 
   // The server starts again: what the lake was synced to is still known, and nothing is read again.
   await engine.close();

@@ -72,6 +72,19 @@ test("a connection that breaks mid-file leaves nothing, and the second try's fil
   assert.deepEqual(await readdir(dir), ["a.part"], "the one that failed twice left no file");
 }));
 
+test("a token refused mid-queue is asked for again, and the file comes down on the new one; one refused twice is final", t => inTemp(t, async dir => {
+  let token = "old";
+  const used = [], stale = [];
+  const fetchImpl = async (_u, { headers }) => { used.push(headers.Authorization); return headers.Authorization === "Bearer new" ? new Response("PAR1 x PAR1") : new Response("", { status: 401 }); };
+  const download = httpsDownload({ getToken: async () => token, renewToken: async was => { stale.push(was); token = "new"; }, sleep: async () => {}, fetchImpl });
+  assert.equal(await download(URL_, join(dir, "a.part")), 11);
+  assert.deepEqual([used, stale], [["Bearer old", "Bearer new"], ["old"]]);
+  const never = httpsDownload({ getToken: async () => "bad", renewToken: async () => {}, sleep: async () => {}, fetchImpl });
+  used.length = 0;
+  await assert.rejects(never(URL_, join(dir, "b.part")), e => e.status === 401);
+  assert.equal(used.length, 2);
+}));
+
 test("no token asks OneLake nothing", t => inTemp(t, async dir => {
   let asked = 0;
   const download = httpsDownload({ getToken: async () => { throw new Error("not signed in"); }, sleep: async () => {},

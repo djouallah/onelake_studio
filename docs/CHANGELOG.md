@@ -2,7 +2,26 @@
 
 ## Unreleased
 
+### Fixed
+
+- **SQL guard:** a function no statement may call (`write_blob`, `query`, DuckLake's own) got past the check when its
+  name was in backticks, or had a zero-width space after it. It is now found however it is written, by DuckDB's own
+  parser too.
+- **Tables that could read wrong rows with no error:**
+  - An Iceberg table whose copy didn't match its snapshot was refused once, then read. It now stays refused, a restart
+    included, until it reads right.
+  - An Iceberg table with equality deletes showed the deleted rows. It is now refused, and says why.
+  - A Delta table with a V2 checkpoint could miss rows. V2 checkpoints and their sidecars are now read.
+  - A renamed Iceberg column was blank in older files, a column whose type changed kept its old type, and a Delta column
+    dropped and added again showed its old values.
+  - A partition value that is only in the Delta log read as blank. Such a table is now refused.
+  - Two tables whose files share a name could read each other's copy on this machine.
+- A long download goes on when the sign-in token expires part way.
+
 ### Changed
+
+- Each table already on this machine is made again from its metadata the first time it is read online. Files already
+  downloaded are kept.
 
 - **dax-sql updated to `0.5.0` from npm:**
   - Tied values rank as in Power BI: the one brand that sold on a day could rank 2, its total rounded differently

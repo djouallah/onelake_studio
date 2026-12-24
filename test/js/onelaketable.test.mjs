@@ -15,7 +15,7 @@ const skip = !FIXTURES && "LAKE_FIXTURES is not set: the lake is tested by its o
 if (skip && process.env.NO_SKIP) throw new Error(skip);
 const require = createRequire(import.meta.url);
 const H = skip ? null : await import("./lake-helpers.mjs");
-const { readDelta, syncTable, snapshotsOf, tableMetaOf, META } = require("../../core/lake/onelaketable.js");
+const { readDelta, readIceberg, syncTable, syncedBrief, refuseTable, dropReplaced, snapshotsOf, tableMetaOf, META } = require("../../core/lake/onelaketable.js");
 const { createTableService, openedSince } = require("../../core/lake/tableservice.js");
 const MAKE = new URL("../fixtures/lake/make_tables.py", import.meta.url).pathname.replace(/^\/([A-Za-z]:)/, "$1");
 const fwd = p => p.replace(/\\/g, "/");
@@ -205,12 +205,109 @@ test("column mapping: a rename after the files were registered keeps their value
     const [before] = await H.rowsOf(lake.c, "SELECT count(region)::BIGINT AS n FROM lake.cm");
     assert.equal(Number(before.n), 1000);
     const state = await readDelta(lake.c, root);
-    await syncTable(lake.c, "cm", state, { dvDir: lake.dvDir });
-    const cols = (await H.rowsOf(lake.c, "DESCRIBE lake.cm")).map(r => r.column_name);
+    const { lake: at } = await syncTable(lake.c, "cm", state, { dvDir: lake.dvDir });
+    const cols = (await H.rowsOf(lake.c, `DESCRIBE lake.${H.qi(at)}`)).map(r => r.column_name);
     assert.deepEqual(cols, ["id", "area", "amount"]);
-    const same = await H.sameRows(lake.c, "lake.cm", `delta_scan(${H.q(root)})`, state.fields.map(f => f.name));
+    const same = await H.sameRows(lake.c, `lake.${H.qi(at)}`, `delta_scan(${H.q(root)})`, state.fields.map(f => f.name));
     assert.deepEqual([same.onlyInFirst, same.onlyInSecond], [0, 0], JSON.stringify(same));
   } finally { lake.close(); }
+});
+
+// --- Tables this reader once read wrong, with no error ---
+
+const extra = name => { const out = execFileSync("python", [MAKE, FIXTURES, "extra", name], { encoding: "utf8" }); return { root: fwd(join(FIXTURES, `extra_${name.replace(/_again$/, "")}`)), out }; };
+const withLake = async (fn, o) => { const lake = await H.openLake(o); try { await fn(lake); } finally { lake.close(); } };
+
+test("a column dropped and added again is another column: followed commit by commit, the old values never come back", { skip }, () => withLake(async lake => {
+  const root = fwd(join(FIXTURES, "cm_readded"));
+  let before = null;
+  for (let v = 0; v <= 3; v++) {
+    const state = await readDelta(lake.c, root, { version: v, ...(before ? { from: before.version, base: before.log } : {}) });
+    const { lake: at } = await syncTable(lake.c, "again", state, { dvDir: lake.dvDir });
+    const [n] = await H.rowsOf(lake.c, `SELECT count(*)::INTEGER AS n${v === 1 ? "" : ", count(v)::INTEGER AS vs"} FROM lake.${H.qi(at)}`);
+    assert.deepEqual(n, [{ n: 100, vs: 100 }, { n: 100 }, { n: 100, vs: 0 }, { n: 150, vs: 50 }][v], `at version ${v}`);
+    before = state;
+  }
+}));
+
+test("a lake table made again is found under its new name, and the old one goes after its grace, its files with it", { skip }, () => withLake(async lake => {
+  const { root } = extra("retyped");
+  const first = await syncTable(lake.c, "x", await readDelta(lake.c, root), { dvDir: lake.dvDir });
+  assert.equal(first.lake, "x");
+  extra("retyped_again");
+  const next = await syncTable(lake.c, "x", await readDelta(lake.c, root), { dvDir: lake.dvDir });
+  assert.notEqual(next.lake, "x", "INTEGER can't become VARCHAR in place");
+  assert.deepEqual((await H.rowsOf(lake.c, `SELECT x FROM lake.${H.qi(next.lake)} ORDER BY x`)).map(r => r.x), ["007", "abc"]);
+  assert.deepEqual((await H.rowsOf(lake.c, "SELECT x FROM lake.x ORDER BY x")).map(r => r.x), [7, 8], "a statement already on its way still finds the old one");
+  assert.equal(await dropReplaced(lake.c, 60_000), 0, "not before its grace");
+  assert.equal(await dropReplaced(lake.c, -1), 1);
+  await assert.rejects(H.rowsOf(lake.c, "SELECT x FROM lake.x"), /does not exist/);
+  const live = await H.rowsOf(lake.c, `SELECT DISTINCT table_id::INTEGER AS t FROM ${META}.ducklake_data_file WHERE end_snapshot IS NULL`);
+  assert.deepEqual(live, [{ t: Number(next.tableId) }]);
+  // Synced on, the new name stays.
+  assert.equal((await syncTable(lake.c, "x", await readDelta(lake.c, root), { dvDir: lake.dvDir })).lake, next.lake);
+}));
+
+test("a widened column reads its old files and its new ones", { skip }, () => withLake(async lake => {
+  const { root } = extra("widened");
+  await syncTable(lake.c, "w", await readDelta(lake.c, root), { dvDir: lake.dvDir });
+  extra("widened_again");
+  const { lake: at } = await syncTable(lake.c, "w", await readDelta(lake.c, root), { dvDir: lake.dvDir });
+  assert.deepEqual((await H.rowsOf(lake.c, `SELECT x::VARCHAR AS v, typeof(x) AS t FROM lake.${H.qi(at)} ORDER BY x`)).map(r => [r.v, r.t]),
+    [["1", "BIGINT"], ["2", "BIGINT"], ["3000000000", "BIGINT"]]);
+}));
+
+test("what the log means isn't known, so nothing is read: a feature not known here, a commit gone, a partition's value in the log only", { skip }, () => withLake(async lake => {
+  await assert.rejects(readDelta(lake.c, extra("unknown_feature").root), e => e.unreadable && /uses madeUpFeature, which isn't read here/.test(e.message));
+  await assert.rejects(readDelta(lake.c, extra("gap").root), /has no commit 2,/);
+  await assert.rejects(readDelta(lake.c, extra("loose_partition").root), e => e.unreadable && /partitioned by region/.test(e.message));
+}));
+
+test("two tables whose files have one name each read their own copies", { skip }, () => withLake(async lake => {
+  extra("same_names");
+  const a = await servedTable(lake, "extra_same_names/a"), b = await servedTable(lake, "extra_same_names/b");
+  await a.sync();
+  await a.service.noteOpened(await a.urls());
+  await a.service.idle();
+  assert.equal((await a.service.held()).locals.length, 1);
+  await b.sync();
+  await b.service.noteOpened(await b.urls());
+  await b.service.idle();
+  await a.sync(); await b.sync();
+  const ends = async n => Object.values((await H.rowsOf(lake.c, `SELECT min(x)::INTEGER AS lo, max(x)::INTEGER AS hi FROM lake.${H.qi(n)}`))[0]);
+  assert.deepEqual(await ends("extra_same_names/a"), [0, 99]);
+  assert.deepEqual(await ends("extra_same_names/b"), [1000, 1099]);
+}));
+
+test("Iceberg: a column renamed, a name given again and a widened type read as Iceberg means them, first synced or followed", { skip }, () => withLake(async lake => {
+  const made = JSON.parse(extra("iceberg").out);
+  for (const [name, { before, after }] of Object.entries(made)) {
+    const want = await H.rowsOf(lake.c, `SELECT * FROM iceberg_scan(${H.q(after)}) ORDER BY id`);
+    for (const steps of [[after], [before, after]]) {
+      let at = null;
+      for (const s of steps) ({ lake: at } = await syncTable(lake.c, `${name}_${steps.length}`, await readIceberg(lake.c, s), { dvDir: lake.dvDir }));
+      assert.deepEqual(await H.rowsOf(lake.c, `SELECT * FROM lake.${H.qi(at)} ORDER BY id`), want, `${name}, after ${steps.length} sync(s)`);
+    }
+  }
+  const values = async (n, col) => (await H.rowsOf(lake.c, `SELECT ${col} AS v FROM iceberg_scan(${H.q(made[n].after)}) ORDER BY id`)).map(r => r.v);
+  assert.deepEqual(await values("renamed", "w"), ["a", "b", "c"]);
+  assert.deepEqual(await values("readded", "v"), [null, null, "c"]);
+}, { extensions: ["avro", "iceberg", "delta", "ducklake"] }));
+
+test("what is refused stays refused in the lake's own file, with where and why, and an older reader's word isn't kept", { skip }, () => withLake(async lake => {
+  await refuseTable(lake.c, "t", "loc/1", "it's wrong");
+  assert.deepEqual(await syncedBrief(lake.c, "t"), { synced: null, refused: { location: "loc/1", why: "it's wrong" } });
+  await lake.c.run(`UPDATE ${META}.studio_refused SET reader = 1`);
+  assert.deepEqual(await syncedBrief(lake.c, "t"), { synced: null, refused: null });
+}));
+
+// A connection that answers readIceberg's questions from memory: no library here writes an equality delete.
+test("an Iceberg table with equality deletes is refused, not read with its deleted rows", async () => {
+  const answers = [[/^DESCRIBE/, [{ column_name: "id", column_type: "INTEGER" }]], [/read_text/, [{ content: JSON.stringify({ location: "/t", snapshots: [] }) }]],
+    [/iceberg_metadata/, [{ content: "DATA", file_path: "/t/a.parquet", record_count: 2 }, { content: "EQUALITY_DELETES", file_path: "/t/d.parquet", record_count: 1 }]],
+    [/read_blob/, []]];
+  const c = { runAndReadAll: async sql => ({ getRowObjectsJson: () => answers.find(([re]) => re.test(sql))[1] }) };
+  await assert.rejects(readIceberg(c, "/t/metadata/1.metadata.json"), e => e.unreadable === true && /equality deletes, which aren't read here/.test(e.message));
 });
 
 // The service on a table the lake names by an abfss:// folder, whose files "download" from the local fixture.
@@ -293,7 +390,7 @@ test("a copy a commit no longer names is deleted; one still named stays", { skip
     await t.service.noteOpened(await t.urls());
     await t.service.idle();
     const held = await t.service.held();
-    assert.equal(held.size, 5);
+    assert.equal(held.locals.length, 5);
     // OPTIMIZE: every file replaced by one.
     execFileSync("python", ["-c", `from deltalake import DeltaTable; DeltaTable(r'''${local}''').optimize.compact()`]);
     await t.sync();
@@ -301,7 +398,7 @@ test("a copy a commit no longer names is deleted; one still named stays", { skip
     await t.service.tidy();   // and, past a grace of 0, deletes them
     const s = await t.service.stats();
     assert.equal(s.deleted, 5, JSON.stringify(s));
-    for (const copy of held.values()) assert.ok(!existsSync(copy), `${copy} should be gone`);
+    for (const copy of held.locals) assert.ok(!existsSync(copy), `${copy} should be gone`);
     // The new file is read from OneLake until a statement opens it; then it comes and stays.
     await t.service.noteOpened(await t.urls());
     await t.service.idle();

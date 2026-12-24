@@ -66,6 +66,8 @@ jobs:
         env:
           NO_SKIP: 1
       - run: python test/fixtures/lake/make_tables.py "$FIXTURES_DIR"
+      # Iceberg tables whose columns were renamed, made by the reference library.
+      - run: pip install "pyiceberg[sql-sqlite,pyarrow]==0.12.0" "pyarrow==24.0.0"
       - run: node --test test/js/onelaketable.test.mjs
         env:
           LAKE_FIXTURES: ${{ env.FIXTURES_DIR }}

@@ -201,6 +201,162 @@ def case_column_mapping(p):
     commit(p, [add(500, 1000)])
     commit(p, [meta({'region': 'area'})])   # a rename: the files keep their names
 
+def v2_checkpoint(p, kind):
+    """The latest checkpoint rewritten as a V2 one: its adds in a sidecar, which it names. `kind`: classic keeps the
+    checkpoint's own name; parquet and json give it a UUID."""
+    v = DeltaTable(p).version()
+    single = f'{log_dir(p)}/{v:020d}.checkpoint.parquet'
+    old = pq.read_table(single)
+    adds = old.filter(old['add'].is_valid()).select(['add'])
+    os.makedirs(f'{log_dir(p)}/_sidecars', exist_ok=True)
+    side = f'{uuid.uuid4()}.parquet'
+    pq.write_table(adds, f'{log_dir(p)}/_sidecars/{side}')
+    meta = [m for m in old['metaData'].to_pylist() if m][0]
+    proto = {'minReaderVersion': 3, 'minWriterVersion': 7, 'readerFeatures': ['v2Checkpoint'], 'writerFeatures': ['v2Checkpoint']}
+    sidecar = {'path': side, 'sizeInBytes': os.path.getsize(f'{log_dir(p)}/_sidecars/{side}'), 'modificationTime': 0}
+    os.remove(single)
+    lc = f'{log_dir(p)}/_last_checkpoint'
+    if os.path.exists(lc): os.remove(lc)
+    if kind == 'json':
+        asdict = lambda x: dict(x) if isinstance(x, list) else (x or {})
+        meta = {**meta, 'configuration': asdict(meta.get('configuration')),
+                'format': {'provider': 'parquet', 'options': asdict((meta.get('format') or {}).get('options'))}}
+        with open(f'{log_dir(p)}/{v:020d}.checkpoint.{uuid.uuid4()}.json', 'w') as o:
+            for a in ({'checkpointMetadata': {'version': v}}, {'protocol': proto}, {'metaData': meta}, {'sidecar': sidecar}): o.write(json.dumps(a) + '\n')
+        return
+    strings = pa.list_(pa.string())
+    schema = pa.schema([
+        ('checkpointMetadata', pa.struct([('version', pa.int64()), ('tags', pa.map_(pa.string(), pa.string()))])),
+        ('protocol', pa.struct([('minReaderVersion', pa.int32()), ('minWriterVersion', pa.int32()), ('readerFeatures', strings), ('writerFeatures', strings)])),
+        ('metaData', old.schema.field('metaData').type), ('add', old.schema.field('add').type),
+        ('sidecar', pa.struct([('path', pa.string()), ('sizeInBytes', pa.int64()), ('modificationTime', pa.int64()), ('tags', pa.map_(pa.string(), pa.string()))])),
+    ])
+    rows4 = [{'checkpointMetadata': {'version': v}}, {'protocol': proto}, {'metaData': meta}, {'sidecar': sidecar}]
+    t = pa.Table.from_pylist([{n: r.get(n) for n in schema.names} for r in rows4], schema=schema)
+    pq.write_table(t, single if kind == 'classic' else f'{log_dir(p)}/{v:020d}.checkpoint.{uuid.uuid4()}.parquet')
+
+def v2_table(p, kind):
+    for k in range(4): write_deltalake(p, rows(k * 100, (k + 1) * 100), mode='append')
+    DeltaTable(p).create_checkpoint()
+    v2_checkpoint(p, kind)
+    # Written by hand from here: delta-rs may not open a table that asks for V2 checkpoints.
+    _, add = mapped_file(p, {n: n for n in ('id', 'region', 'amount')}, rows(400, 500), ids=False)
+    commit(p, [{'protocol': {'minReaderVersion': 3, 'minWriterVersion': 7, 'readerFeatures': ['v2Checkpoint'], 'writerFeatures': ['v2Checkpoint']}}, add])
+
+def case_v2_classic(p): v2_table(p, 'classic')
+def case_v2_uuid(p): v2_table(p, 'parquet')
+def case_v2_json(p): v2_table(p, 'json')
+
+def mapped_file(p, phys, table, folder='', values=None, ids=True):
+    """A data file with each column under its physical name, and the add that names it."""
+    arrow = pa.schema([pa.field(phys[f.name], f.type, metadata={b'PARQUET:field_id': str(i + 1).encode()} if ids else None) for i, f in enumerate(table.schema)])
+    name = f'{folder}part-{uuid.uuid4()}.snappy.parquet'
+    os.makedirs(os.path.dirname(f'{p}/{name}'), exist_ok=True)
+    pq.write_table(pa.table([c.combine_chunks() for c in table.columns], schema=arrow), f'{p}/{name}')
+    return name, {'add': {'path': name, 'partitionValues': values or {}, 'size': os.path.getsize(f'{p}/{name}'), 'modificationTime': 0,
+                          'dataChange': True, 'stats': json.dumps({'numRecords': table.num_rows})}}
+
+def mapped_meta(fields, partitions=()):
+    """A table's metadata under column mapping: fields are (name, type, id, physical name)."""
+    return {'metaData': {'id': 'cm-made', 'format': {'provider': 'parquet', 'options': {}}, 'partitionColumns': list(partitions), 'createdTime': 0,
+        'schemaString': json.dumps({'type': 'struct', 'fields': [{'name': n, 'type': t, 'nullable': True,
+            'metadata': {'delta.columnMapping.id': i, 'delta.columnMapping.physicalName': ph}} for n, t, i, ph in fields]}),
+        'configuration': {'delta.columnMapping.mode': 'name', 'delta.columnMapping.maxColumnId': '9'}}}
+
+def case_cm_readded(p):
+    """A column dropped, then another added under its name: the old files' values are the old column's."""
+    os.makedirs(log_dir(p))
+    phys = {'id': 'col-id', 'v': 'col-v1'}
+    old = pa.table({'id': pa.array(range(100), pa.int64()), 'v': pa.array([f'old {i}' for i in range(100)])})
+    new = pa.table({'id': pa.array(range(100, 150), pa.int64()), 'v': pa.array([f'new {i}' for i in range(50)])})
+    with open(f'{log_dir(p)}/{0:020d}.json', 'w') as o:
+        for a in ({'protocol': {'minReaderVersion': 2, 'minWriterVersion': 5}}, mapped_meta([('id', 'long', 1, 'col-id'), ('v', 'string', 2, 'col-v1')]),
+                  mapped_file(p, phys, old)[1]): o.write(json.dumps(a) + '\n')
+    commit(p, [mapped_meta([('id', 'long', 1, 'col-id')])])
+    commit(p, [mapped_meta([('id', 'long', 1, 'col-id'), ('v', 'string', 3, 'col-v2')])])
+    commit(p, [mapped_file(p, {'id': 'col-id', 'v': 'col-v2'}, new, ids=False)[1]])
+
+def case_cm_partitioned(p):
+    """Partitioned under column mapping: the folder and the log both call the column by its physical name."""
+    os.makedirs(log_dir(p))
+    with open(f'{log_dir(p)}/{0:020d}.json', 'w') as o:
+        for a in ({'protocol': {'minReaderVersion': 2, 'minWriterVersion': 5}},
+                  mapped_meta([('id', 'long', 1, 'col-id'), ('region', 'string', 2, 'col-region')], ['region'])): o.write(json.dumps(a) + '\n')
+        for r in ('north', 'south'):
+            t = pa.table({'id': pa.array(range(50), pa.int64())})
+            o.write(json.dumps(mapped_file(p, {'id': 'col-id'}, t, f'col-region={r}/', {'col-region': r})[1]) + '\n')
+
+# Not in CASES: what is refused, and what delta_scan isn't asked about. python make_tables.py <folder> extra <name>
+def extra_loose_partition(p):
+    """The value in the log only, as delta.randomizeFilePrefixes and some writers leave it."""
+    os.makedirs(log_dir(p))
+    with open(f'{log_dir(p)}/{0:020d}.json', 'w') as o:
+        for a in ({'protocol': {'minReaderVersion': 2, 'minWriterVersion': 5}},
+                  mapped_meta([('id', 'long', 1, 'col-id'), ('region', 'string', 2, 'col-region')], ['region']),
+                  mapped_file(p, {'id': 'col-id'}, pa.table({'id': pa.array(range(50), pa.int64())}), 'aB/', {'col-region': 'north'})[1]): o.write(json.dumps(a) + '\n')
+
+def extra_unknown_feature(p):
+    write_deltalake(p, rows(0, 10), mode='append')
+    commit(p, [{'protocol': {'minReaderVersion': 3, 'minWriterVersion': 7, 'readerFeatures': ['deletionVectors', 'madeUpFeature'], 'writerFeatures': ['deletionVectors', 'madeUpFeature']}}])
+
+def extra_gap(p):
+    for k in range(4): write_deltalake(p, rows(k * 10, (k + 1) * 10), mode='append')
+    os.remove(f'{log_dir(p)}/{2:020d}.json')
+
+def extra_retyped(p):
+    write_deltalake(p, pa.table({'x': pa.array([7, 8], pa.int32())}), mode='append')
+def extra_retyped_again(p):
+    write_deltalake(p, pa.table({'x': pa.array(['007', 'abc'])}), mode='overwrite', schema_mode='overwrite')
+
+def extra_widened(p):
+    """Type widening: the same column, INT in the first file and BIGINT in the table and the second."""
+    write_deltalake(p, pa.table({'x': pa.array([1, 2], pa.int32())}), mode='append')
+def extra_widened_again(p):
+    f = ['typeWidening']
+    commit(p, [{'protocol': {'minReaderVersion': 3, 'minWriterVersion': 7, 'readerFeatures': f, 'writerFeatures': f}},
+               {'metaData': {'id': 'widened', 'format': {'provider': 'parquet', 'options': {}}, 'partitionColumns': [], 'createdTime': 0, 'configuration': {},
+                             'schemaString': json.dumps({'type': 'struct', 'fields': [{'name': 'x', 'type': 'long', 'nullable': True, 'metadata': {}}]})}},
+               mapped_file(p, {'x': 'x'}, pa.table({'x': pa.array([3000000000], pa.int64())}), ids=False)[1]])
+
+def extra_same_names(p):
+    """Two tables whose files have the same name and size, as converted Parquet folders do."""
+    for t, base in (('a', 0), ('b', 1000)):
+        os.makedirs(f'{p}/{t}/_delta_log')
+        pq.write_table(pa.table({'x': pa.array(range(base, base + 100), pa.int64())}), f'{p}/{t}/part-0.parquet', compression='none', use_dictionary=False)
+        with open(f'{p}/{t}/_delta_log/{0:020d}.json', 'w') as o:
+            for a in ({'protocol': {'minReaderVersion': 1, 'minWriterVersion': 2}},
+                      {'metaData': {'id': t, 'format': {'provider': 'parquet', 'options': {}}, 'partitionColumns': [], 'createdTime': 0, 'configuration': {},
+                                    'schemaString': json.dumps({'type': 'struct', 'fields': [{'name': 'x', 'type': 'long', 'nullable': True, 'metadata': {}}]})}},
+                      {'add': {'path': 'part-0.parquet', 'partitionValues': {}, 'size': os.path.getsize(f'{p}/{t}/part-0.parquet'), 'modificationTime': 0,
+                               'dataChange': True, 'stats': json.dumps({'numRecords': 100})}}): o.write(json.dumps(a) + '\n')
+
+def extra_iceberg(p):
+    """Iceberg tables whose columns were renamed, given a name another had, and widened. Prints each step's metadata file."""
+    from pyiceberg.catalog.sql import SqlCatalog
+    from pyiceberg.types import LongType, StringType
+    os.makedirs(p)
+    cat = SqlCatalog('t', uri=f'sqlite:///{p}/catalog.db', warehouse=p)
+    cat.create_namespace('n')
+    made = {}
+    at = lambda t: t.metadata_location.replace('file://', '')
+    for name in ('renamed', 'readded', 'widened'):
+        first = pa.table({'id': pa.array([1, 2], pa.int32()), 'v': pa.array(['a', 'b'])})
+        t = cat.create_table(f'n.{name}', schema=first.schema, location=f'{p}/{name}')
+        t.append(first)
+        before = at(t)
+        if name == 'renamed':
+            with t.update_schema() as u: u.rename_column('v', 'w')
+            t.append(pa.table({'id': pa.array([3], pa.int32()), 'w': pa.array(['c'])}))
+        elif name == 'readded':
+            with t.update_schema(allow_incompatible_changes=True) as u: u.delete_column('v')
+            with t.update_schema() as u: u.add_column('v', StringType())
+            t.append(pa.table({'id': pa.array([3], pa.int32()), 'v': pa.array(['c'])}))
+        else:
+            with t.update_schema() as u: u.update_column('id', field_type=LongType())
+            t.append(pa.table({'id': pa.array([3000000000], pa.int64()), 'v': pa.array(['c'])}))
+        made[name] = {'before': before, 'after': at(t)}
+    print(json.dumps(made))
+
 def churn(p, step):
     if step == 0: write_deltalake(p, rows(0, 1000), mode='append')
     elif step == 1: write_deltalake(p, rows(1000, 2000), mode='append')
@@ -220,6 +376,12 @@ if __name__ == '__main__':
         if sys.argv[3] == '0': shutil.rmtree(p, ignore_errors=True)
         churn(p, int(sys.argv[3]))
         print(json.dumps({'version': DeltaTable(p).version(), 'steps': CHURN_STEPS}))
+        sys.exit()
+    if len(sys.argv) > 2 and sys.argv[2] == 'extra':
+        name = sys.argv[3]
+        p = f'{OUT}/extra_{name.removesuffix("_again")}'
+        if not name.endswith('_again'): shutil.rmtree(p, ignore_errors=True)
+        globals()[f'extra_{name}'](p)
         sys.exit()
     os.makedirs(OUT, exist_ok=True)
     made = {}

@@ -28,8 +28,17 @@ const { sqlStr: q, assertOneLakeUrl } = require('../sql');
 const { META, rows } = require('./onelaketable');
 
 const HELD = `${META}.studio_held`;
-// What is held here, by the path the lake gave a file before its copy came, on connection `c`.
-const heldOn = async c => new Map((await rows(c, `SELECT path, local FROM ${HELD} WHERE unread_since IS NULL`)).map(r => [r.path, r.local]));
+// What is held here, on connection `c`: the local copy of a file by its whole OneLake URL and its size, or null. By the
+// URL, as two tables can each have a part-0.parquet. `locals`: every copy.
+const heldOn = async (c, filesDir) => {
+  const bytes = new Map((await rows(c, `SELECT local, bytes FROM ${HELD} WHERE unread_since IS NULL`)).map(r => [r.local, Number(r.bytes)]));
+  const copyOf = (url, size) => {
+    let local;
+    try { local = localOf(filesDir, url); } catch (_) { return null; }
+    return bytes.has(local) && bytes.get(local) === Number(size) ? local : null;
+  };
+  return Object.assign(copyOf, { locals: [...bytes.keys()] });
+};
 
 // abfss://<workspace>@<host>/<rest> -> https://<host>/<workspace>/<rest>, which a GET reads. Only OneLake's
 // host: the GET carries the token, and the path is one a table's metadata named.
@@ -174,7 +183,9 @@ function createTableService({ withConn, filesDir, download, maxBytes = 10 * 1024
         const f = (await remoteFiles(c)).filter(r => r.url === url);
         if (f.length) {
           await c.run(`UPDATE ${META}.ducklake_data_file SET path = ${q(local)}, path_is_relative = false WHERE data_file_id IN (${f.map(r => r.id).join(', ')})`);
-          await c.run(`INSERT OR REPLACE INTO ${HELD} VALUES (${q(local)}, ${q(f[0].path)}, ${f[0].relative}, ${size}, ${stamp()}, NULL)`);
+          // Named as the lake named it, or by its URL when two tables name it their own ways.
+          const alike = f.every(r => r.path === f[0].path && r.relative === f[0].relative);
+          await c.run(`INSERT OR REPLACE INTO ${HELD} VALUES (${q(local)}, ${q(alike ? f[0].path : url)}, ${alike && f[0].relative}, ${size}, ${stamp()}, NULL)`);
         }
         await c.run('COMMIT');
         if (f.length) landed();
@@ -227,10 +238,10 @@ function createTableService({ withConn, filesDir, download, maxBytes = 10 * 1024
     }
   }
 
-  /** What is held here, by the path the lake gave a file before its copy came: for syncTable. */
+  /** What is held here: for syncTable. */
   async function held() {
     await init();
-    return withConn(heldOn);
+    return withConn(c => heldOn(c, filesDir));
   }
 
   /**
@@ -275,10 +286,11 @@ function createTableService({ withConn, filesDir, download, maxBytes = 10 * 1024
 /**
  * A download over HTTPS with a bearer token: the whole file, written to dst as it arrives, so a large file is
  * never held whole in memory and the engine's process isn't stopped for one write. Tried once more when the
- * connection or the server failed; a refusal (a 4xx but 429) is final.
+ * connection or the server failed; a refusal (a 4xx but 429) is final. A 401 is the token's: `renewToken(stale)` waits for
+ * a newer one, and the download goes once more on it.
  */
-function httpsDownload({ getToken, fetchImpl = fetch, sleep = ms => new Promise(r => setTimeout(r, ms)), idleMs = DOWNLOAD_IDLE_MS }) {
-  const once = async (url, dst) => {
+function httpsDownload({ getToken, renewToken = null, fetchImpl = fetch, sleep = ms => new Promise(r => setTimeout(r, ms)), idleMs = DOWNLOAD_IDLE_MS }) {
+  const once = async (url, dst, token) => {
     // No answer, or no more bytes, for `idleMs`: the download is over. A file's size says nothing of how long it
     // takes, so there is no limit on the whole; one that stopped arriving would otherwise hold its place for good.
     const quiet = new AbortController();
@@ -289,7 +301,7 @@ function httpsDownload({ getToken, fetchImpl = fetch, sleep = ms => new Promise(
       const gaveUp = new Promise((_, reject) => quiet.signal.addEventListener('abort', () => reject(quiet.signal.reason), { once: true }));
       gaveUp.catch(() => {});
       res = await Promise.race([gaveUp,
-        fetchImpl(httpsOf(url), { headers: { Authorization: `Bearer ${await getToken()}`, 'x-ms-version': '2023-11-03' }, signal: quiet.signal })]);
+        fetchImpl(httpsOf(url), { headers: { Authorization: `Bearer ${token}`, 'x-ms-version': '2023-11-03' }, signal: quiet.signal })]);
     } catch (e) { throw quiet.signal.aborted ? quiet.signal.reason : e; }
     finally { clearTimeout(waiting); }
     if (!res.ok) {
@@ -306,11 +318,13 @@ function httpsDownload({ getToken, fetchImpl = fetch, sleep = ms => new Promise(
     return statSync(dst).size;
   };
   return async (url, dst) => {
-    try { return await once(url, dst); }
+    const token = await getToken();
+    try { return await once(url, dst, token); }
     catch (e) {
-      if (e.status && e.status !== 429 && e.status < 500) throw e;
-      await sleep(RETRY_MS);
-      return once(url, dst);
+      if (e.status === 401 && renewToken) await renewToken(token);
+      else if (e.status && e.status !== 429 && e.status < 500) throw e;
+      else await sleep(RETRY_MS);
+      return once(url, dst, await getToken());
     }
   };
 }

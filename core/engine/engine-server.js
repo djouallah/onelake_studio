@@ -11,7 +11,7 @@
 //   server -> window   { ok, uri, capabilities, tmpDir }
 //   window -> server   { stop: true }      Sign Out, a restart, Clear Cached OneLake Data
 //   window -> server   { id, stats | othersRunning | logs | storageToken | lakeTable | lakeSync | lakeTables | lakeLocal | lakeSnapshots | lakeTableMeta | lakeStats | lakeFetch | lakeStop | icebergAttach | icebergDetach | deltaAttach | deltaDetach | listen }, answered { id, value | error }
-//   server -> window   { reattach: true }   its own news, with no id
+//   server -> window   { reattach: true } | { tokenWanted: true }   its own news, with no id
 //
 // A window gone is a window whose queries nobody is waiting for: Quack lets them run on, so they
 // are cancelled here. With no window left the server waits `idleMs`, so a window reload finds it
@@ -66,6 +66,7 @@ async function main({ token, pipe, options, logFile, idleMs = 60_000, logsFile =
     catch (e) { log(`the log file could not be made: ${e.message}`); }
   }
   const engine = createEngineHost({ ...options, serve: { token }, logsFile, onWarn: log,
+    onTokenWanted: () => { for (const c of clients) { if (!c.sock.destroyed) c.sock.write(`${JSON.stringify({ tokenWanted: true })}\n`); } },
     onLog: b => log(`booted in ${b.totalMs}ms: ${b.stages.map(s => `${s.stage} ${s.ms}ms`).join(', ')}`) });
 
   let idle = null, state = null, reaper = null, stopping = false, logs = null, keeper = null;

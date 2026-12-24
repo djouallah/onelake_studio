@@ -41,7 +41,7 @@ const { sqlStr, quoteIdent, storedFault, ONELAKE_SCOPES, scopeOfUrl, oneLakeScop
 const { sqlName, sqlPart, itemPart, displayName, abfssUrl, MODEL_KIND, modelSqlName, ENGINE_DB } = require('../names');
 const { revalidate, sameAnswer } = require('../onelake/store');
 const { mapPool } = require('../onelake/http');
-const { readDelta, readIceberg, syncTable, attachLake, syncedOf, syncedBrief, syncedAll, localAll, snapshotsOf, tableMetaOf } = require('../lake/onelaketable');
+const { readDelta, readIceberg, syncTable, mustRemake, refuseTable, allowTable, dropReplaced, attachLake, syncedOf, syncedBrief, syncedAll, localAll, snapshotsOf, tableMetaOf } = require('../lake/onelaketable');
 const { createTableService, httpsDownload, openedSince, heldOn } = require('../lake/tableservice');
 const { tableReadCopies, TABLE_READ_FOLDER } = require('../lake/tableread');
 
@@ -230,7 +230,7 @@ function createEngineHost({ extensionDir, onLog = () => {}, onCatalog = () => {}
                             resolveLakehouse = null, onWritten = () => {},
                             catalogTables = null, offlineReason = () => null, checkConnectivity = null, tableWritesAllowed = () => true, dropAllowed = () => false,
                             copyAllowed = () => true,
-                            onRowsRead = () => {}, onFileRead = () => {}, onTablesUsed = () => {}, onActivity = () => {}, serve = null, remote = null } = {}) {
+                            onRowsRead = () => {}, onFileRead = () => {}, onTablesUsed = () => {}, onActivity = () => {}, onTokenWanted = () => {}, serve = null, remote = null } = {}) {
   let instance = null;
   let served = null;            // serve: the address Quack answers on
   // The connection for the host's OWN statements — the secret, extension loading. Page
@@ -400,6 +400,13 @@ function createEngineHost({ extensionDir, onLog = () => {}, onCatalog = () => {}
       // A window of the shared engine: the server has done all of the below.
       if (remote) {
         instance = await remote();
+        // The server's downloads outlived the token they had: this window's own, asked for afresh, sent over even when
+        // it is the one this window has already.
+        if (instance.onTokenWanted) instance.onTokenWanted(() => {
+          if (!getToken || offlineReason()) return;
+          Promise.resolve(getToken({ fresh: true })).then(t => t && instance && instance.setStorageToken(t, [...storageScopes]))
+            .catch(e => onWarn(`the engine asked for a newer token, and there is none: ${e.message}`));
+        });
         mark('joined the shared engine');
         if (closed) throw new Error('the engine was closed');
         conn = await instance.connect();
@@ -690,8 +697,23 @@ function createEngineHost({ extensionDir, onLog = () => {}, onCatalog = () => {}
   // (tableservice.js). What a statement opens is what comes down: DuckDB's own FileSystem log says which.
   // The lake is the engine's that holds DuckDB, the server's on the shared engine: a window asks it over
   // the control pipe (lakeTable). Without a cache folder there is no lake, and no OneLake table is read (sourceOf).
-  const LAKE_POLL_MS = 1000, LAKE_TIDY_MS = 60 * 1000;
+  const LAKE_POLL_MS = 1000, LAKE_TIDY_MS = 60 * 1000, LAKE_GRACE_MS = 15 * 60 * 1000;
   let lakeService = null, lakeToken = null, lakeDirs = null;
+  // OneLake refused the table service's token: a newer one, asked of whoever signs in, for every download waiting on it.
+  // The server signs in nowhere, so it asks its windows (onTokenWanted), and their answer is a storage token like any.
+  const TOKEN_WAIT_MS = 60_000;
+  let renewing = null;
+  function renewToken(stale) {
+    if (lakeToken && lakeToken !== stale) return Promise.resolve();
+    return renewing || (renewing = (async () => {
+      if (getToken) await ensureAuth(true);
+      else onTokenWanted();
+      for (const until = Date.now() + (getToken ? 0 : TOKEN_WAIT_MS); lakeToken === stale;) {
+        if (closed || Date.now() >= until) throw new Error('OneLake refused the token, and there is no newer one');
+        await new Promise(r => setTimeout(r, 200));
+      }
+    })().finally(() => { renewing = null; }));
+  }
   async function openLake() {
     const root = join(fileCacheDir, lakeFolder);
     lakeDirs = { meta: join(root, 'meta.ducklake'), files: join(root, 'files'), deletes: join(root, 'deletes') };
@@ -717,7 +739,7 @@ function createEngineHost({ extensionDir, onLog = () => {}, onCatalog = () => {}
     lakeService = createTableService({
       withConn: fn => admin(() => fn(conn)),
       filesDir: duckdbPath(lakeDirs.files),
-      download: httpsDownload({ getToken: async () => { if (!lakeToken) throw new Error('not signed in'); return lakeToken; } }),
+      download: httpsDownload({ getToken: async () => { if (!lakeToken) throw new Error('not signed in'); return lakeToken; }, renewToken }),
       // 0 (the disk cache set to nothing): a table is read from OneLake, and nothing comes here.
       maxBytes: Math.max(0, Number(fileCacheMaxBytes) || 0),
       log: onWarn,
@@ -735,7 +757,13 @@ function createEngineHost({ extensionDir, onLog = () => {}, onCatalog = () => {}
       } catch (e) { if (!closed) onWarn(`the table service missed what was read — ${e.message}`); }
     };
     every(poll, LAKE_POLL_MS);
-    every(() => { if (!closed) lakeService.tidy().catch(e => onWarn(`the table service could not tidy — ${e.message}`)); }, LAKE_TIDY_MS);
+    every(async () => {
+      if (closed) return;
+      try {
+        await admin(() => dropReplaced(conn, LAKE_GRACE_MS));
+        await lakeService.tidy();
+      } catch (e) { if (!closed) onWarn(`the table service could not tidy — ${e.message}`); }
+    }, LAKE_TIDY_MS);
     if (!serve) await conn.run(`CALL enable_logging(['FileSystem'], storage = 'memory');`);
   }
 
@@ -755,18 +783,25 @@ function createEngineHost({ extensionDir, onLog = () => {}, onCatalog = () => {}
     if (!capabilities.lake) throw new Error('this engine has no lake');
     const name = lakeNameOf(folderOf(which));
     // Asked before every statement that names the table: without its log.
-    const was = await withConn(c => syncedBrief(c, name), agentLive);
-    if (lakeWrong.has(name) && !which.check && !which.fresh) throw new Error(`${which.metadataLocation || which.deltaTable}: ${lakeWrong.get(name)}`);
-    if (which.check) return was ? { name, location: was.location, at: was.syncedAt } : { name: null };
-    if (which.offline) return { name: was || await inLake(name) ? name : null };
-    if (was && !which.fresh) return { name };
+    const { synced: was, refused } = await withConn(c => syncedBrief(c, name), agentLive);
+    // One found unreadable stays so, over a restart too, until its metadata moves on or it is asked for afresh. One
+    // whose sync never got to its check is synced again.
+    if (refused) {
+      if (which.check) return { name: null };
+      const again = !which.offline && (which.fresh || !refused.why || (which.metadataLocation || null) !== (refused.location || null));
+      if (!again) throw new Error(`${which.metadataLocation || which.deltaTable}: ${refused.why || 'its last sync was not finished, so it isn\'t read until it is synced again'}`);
+      return lakeSync(which);
+    }
+    // Made by an older reader: made again before it is read, but offline, where it is all there is.
+    const old = was && !was.current && !which.offline;
+    if (which.check) return was && !old ? { name: was.lake, location: was.location, at: was.syncedAt } : { name: null };
+    if (which.offline) return { name: was ? was.lake : await inLake(name) ? name : null };
+    if (was && !old && !which.fresh) return { name: was.lake };
     return lakeSync(which);
   }
 
   // One sync of a table at a time: another asked for meanwhile waits for it, and goes on from where it got to.
   const lakeSyncs = new Map();
-  // Lake tables whose rows didn't come to what their snapshot holds, and why: refused until synced right.
-  const lakeWrong = new Map();
   function lakeSync(which) {
     if (!capabilities.lake) return Promise.reject(new Error('this engine has no lake'));
     const name = lakeNameOf(folderOf(which));
@@ -779,33 +814,43 @@ function createEngineHost({ extensionDir, onLog = () => {}, onCatalog = () => {}
   // writes go in turn with the host's statements (admin). A Delta table goes on from the version last synced, the
   // same table's: one dropped and made again at its path has another id.
   async function syncOnce(name, which) {
+    try { return await syncNow(name, which); }
+    catch (e) {
+      if (e && e.unreadable) await admin(() => refuseTable(conn, name, which.metadataLocation || null, e.message));
+      throw e;
+    }
+  }
+  async function syncNow(name, which) {
     const folder = folderOf(which);
     return withConn(async c => {
       const was = await syncedOf(c, name);
-      const same = was && was.log && (!was.uuid || !which.uuid || was.uuid === String(which.uuid));
+      const same = was && was.current && was.log && (!was.uuid || !which.uuid || was.uuid === String(which.uuid));
       // Before anything of it is read: where the table is, and for an Iceberg table where its manifests say its
       // files are. A Delta table's files are under its folder, but for a deletion vector kept by its full path.
       const allow = urls => allowStorage(urls.map(scopeOfUrl));
       await allow([which.deltaTable || which.metadataLocation]);
-      const state = which.deltaTable
-        ? await readDelta(c, which.deltaTable, { ...(same ? { from: Number(was.version), base: was.log } : {}), withConn: fn => withConn(fn, agentLive) })
+      const delta = from => readDelta(c, which.deltaTable, { ...from, withConn: fn => withConn(fn, agentLive) });
+      let state = which.deltaTable ? await delta(same ? { from: Number(was.version), base: was.log } : {})
         : await readIceberg(c, which.metadataLocation, { allow });
+      // Its lake table is made again: from the whole log, which has every file's column stats.
+      if (!state.whole && mustRemake(was.kept, state)) state = await delta({});
       await allow(state.files.filter(f => f.deletes && f.deletes.dv && f.deletes.dv.storageType === 'p').map(f => f.deletes.dv.pathOrInlineDv));
-      const synced = { folder, location: which.metadataLocation || null, listed: which.listed || null, uuid: which.uuid || null };
+      await allow(state.files.map(f => f.path).filter(p => /^abfss?:/i.test(p)));
+      const synced = { folder, location: which.metadataLocation || null, listed: which.listed || null, uuid: which.uuid || null,
+        check: state.liveRows != null };
       const r = await admin(async () => syncTable(conn, name, state, { dvDir: duckdbPath(lakeDirs.deletes), held: await heldNow(), synced }));
       // Held to what the snapshot says it holds: a lake table that reads other rows is never read (lakeTable), and
       // says why, until a sync reads it right. Wrong rows are worse than none.
       if (state.liveRows != null) {
-        const got = await withConn(k => k.runAndReadAll(`SELECT count(*)::BIGINT AS n FROM lake.main.${quoteIdent(name)}`), agentLive);
+        const got = await withConn(k => k.runAndReadAll(`SELECT count(*)::BIGINT AS n FROM lake.main.${quoteIdent(r.lake)}`), agentLive);
         const n = Number(got.getRowObjectsJson()[0].n);
         if (n !== state.liveRows) {
           const why = `its copy in the lake reads ${n.toLocaleString('en')} rows, where its snapshot holds ${state.liveRows.toLocaleString('en')}, so it isn't read`;
-          lakeWrong.set(name, why);
-          throw new Error(`${which.metadataLocation}: ${why}`);
+          throw Object.assign(new Error(why), { unreadable: true });
         }
+        await admin(() => allowTable(conn, name));
       }
-      lakeWrong.delete(name);
-      return { name, version: String(state.version), added: r.added, ended: r.ended, commitsRead: state.commitsRead == null ? null : state.commitsRead };
+      return { name: r.lake, version: String(state.version), added: r.added, ended: r.ended, commitsRead: state.commitsRead == null ? null : state.commitsRead };
     }, agentLive);
   }
   // Every lake table and what it was last synced from: what the sync service watches.
@@ -820,11 +865,11 @@ function createEngineHost({ extensionDir, onLog = () => {}, onCatalog = () => {}
   const lakeName = async w => {
     await init();
     if (!capabilities.lake) return null;
-    return (await lakeOf({ deltaTable: w.deltaTable || null, metadataLocation: w.metadataLocation, check: true })).name || null;
+    return (await lakeOf({ deltaTable: w.deltaTable || null, metadataLocation: w.metadataLocation, check: true, offline: true })).name || null;
   };
   // The service's own connection is the admin one: inside admin() already, so asked of it directly. None
   // before the service's first look has made its table.
-  const heldNow = () => heldOn(conn).catch(() => new Map());
+  const heldNow = () => heldOn(conn, duckdbPath(lakeDirs.files)).catch(() => null);
 
   // ---------------------------------------------------------------------------
   // OneLake, spoken by DuckDB itself
@@ -954,7 +999,7 @@ function createEngineHost({ extensionDir, onLog = () => {}, onCatalog = () => {}
     if (!resolveTable) throw new Error('this engine cannot name OneLake tables');
     if (!reachable(ref)) return null;
     // `held`: what the lake holds of a table, so one it holds is named from what the catalog keeps alone (sqltables.js).
-    const held = capabilities.lake ? w => lakeOf({ deltaTable: w.deltaTable || null, metadataLocation: w.metadataLocation, check: true }) : null;
+    const held = capabilities.lake ? w => lakeOf({ deltaTable: w.deltaTable || null, metadataLocation: w.metadataLocation, check: true, offline: !!offlineReason() }) : null;
     const r = await resolveTable(ref, { ...o, secured: refusedHere.has(nameOf(ref).toLowerCase()), held });
     if (r == null) return null;
     let source;

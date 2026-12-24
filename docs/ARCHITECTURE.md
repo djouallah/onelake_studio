@@ -331,7 +331,7 @@ is named by where it is: its OneLake path, until it has come to this machine who
 A table can be part here and part on OneLake, and DuckDB opens each file where its name says.
 
 - **A table is synced from its own metadata, and no data file is read for that.** A Delta table from its `_delta_log`:
-  the newest checkpoint, in one part or several, and the commits after it, a file known by its path and its deletion
+  the newest checkpoint, in one part or several, or a V2 one with its sidecars, and the commits after it, a file known by its path and its deletion
   vector together, as Delta reconciles them. An Iceberg table from its manifests. What is synced is its schema and its live
   files: each one's size, row count, partition values and deletes. Each sync is one snapshot of the lake table: a file no
   longer live is ended, a new one added, a column added, renamed (under column mapping) or dropped.
@@ -358,7 +358,18 @@ A table can be part here and part on OneLake, and DuckDB opens each file where i
   file once for each. Column mapping and partitions are kept.
 - **Held to its snapshot:** after an Iceberg table is synced, its lake table's rows are counted and must come to what
   its snapshot says it holds (`total-records` less `total-position-deletes`). One that doesn't is never read, and the
-  statement says why, until a sync reads it right: wrong rows are worse than none.
+  statement says why, until a sync reads it right: wrong rows are worse than none. The refusal is in the lake's own
+  file (`studio_refused`), so a restart keeps it.
+- **What can't be read right is refused by name:** an Iceberg table with equality deletes or a column default for older
+  rows, a Delta table that uses a reader feature not known here, one with a commit missing from its log, and one with a
+  file outside the `col=value` folder its partition is read from.
+- **Columns are known by what they are, not by name:** a Delta column by its name in the files, an Iceberg one by its
+  field id. An Iceberg table whose columns were ever renamed has each data file's footer read, for what that file
+  calls them. A lake table takes columns added at the end. After a rename, a new type, or a column dropped or added
+  again, it is made again beside the old one (`studio_shape` says which is read), in one transaction, with the files
+  already on this machine kept. The old one is dropped 15 minutes later.
+- **A lake table remembers which version of the reader made it.** One made by an older version is made again from its
+  metadata before it is next read, online. Offline it is read as it is.
 - **What a statement reads comes here.** The server keeps DuckDB's log of the files statements open. A file
   opened on OneLake is queued, downloaded whole over HTTPS, opened once here (on Windows the first open of a new file
   can wait many seconds, and a statement mustn't be the one that waits), and then its name in the lake becomes the copy,

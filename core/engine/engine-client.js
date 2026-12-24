@@ -585,10 +585,14 @@ function createRemote({ onGone = () => {}, ...cfg }) {
     // Listened to from here, not once the client is open: that takes seconds, and a reattach said or the
     // server gone meanwhile was lost, with a dead engine left in the window.
     let client = null, closing = false, gone = false, reattachSaid = false;
+    // The window's answer when the server asks for a newer OneLake token (engine-host.js).
+    let tokenWanted = () => {};
     sock.on('error', () => {});
     sock.on('close', () => { gone = true; if (!closing && client) onGone(); });
     const ask = controlChannel(sock, m => {
-      if (!m.reattach || closing) return;
+      if (closing) return;
+      if (m.tokenWanted) tokenWanted();
+      if (!m.reattach) return;
       if (client) client.reattach().catch(() => {});
       else reattachSaid = true;
     }, rest);
@@ -691,6 +695,7 @@ function createRemote({ onGone = () => {}, ...cfg }) {
       // token goes this way for that reason: a statement sent over Quack is in the log.
       // A connection on this window's own DuckDB, for what needs no server: asking its parser.
       connectLocal: () => local.connect(),
+      onTokenWanted: fn => { tokenWanted = fn; },
       setStorageToken: (token, scopes = []) => ask({ storageToken: token, storageScopes: scopes }),
       allowStorage: scopes => ask({ storageScopes: scopes }),
       lakeTable: t => ask({ lakeTable: t }),
