@@ -1,0 +1,8 @@
+{
+  "name": "onelake-studio-vsce",
+  "private": true,
+  "description": "The packager and publisher, with everything it runs held to its lockfile: the publish job runs it signed in to the Marketplace.",
+  "dependencies": {
+    "@vscode/vsce": "3.9.2"
+  }
+}

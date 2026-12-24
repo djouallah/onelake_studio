@@ -34,14 +34,20 @@ jobs:
       - name: Resolve
         run: |
           set -euo pipefail
-          rm -f package-lock.json
-          npm install --package-lock-only --ignore-scripts --no-audit --no-fund --registry https://registry.npmjs.org
-          grep -q '"resolved": "https://registry.npmjs.org/' package-lock.json
-          ! grep -q 'pkgs.visualstudio.com\|packagefeedproxy' package-lock.json
+          # The extension's, and vsce's (scripts/vsce), which packages it and publishes it.
+          for dir in . scripts/vsce; do
+            (
+              cd "$dir"
+              rm -f package-lock.json
+              npm install --package-lock-only --ignore-scripts --no-audit --no-fund --registry https://registry.npmjs.org
+              grep -q '"resolved": "https://registry.npmjs.org/' package-lock.json
+              ! grep -q 'pkgs.visualstudio.com\|packagefeedproxy' package-lock.json
+            )
+          done
 
       - name: Commit, if anything changed
         run: |
-          git add package-lock.json
+          git add package-lock.json scripts/vsce/package-lock.json
           if git diff --cached --quiet; then
             echo "lockfile already current"; exit 0
           fi
