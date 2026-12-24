@@ -25,6 +25,8 @@ import { PINS, npmFile } from './cdn.js';
 import { modelOf } from './explore/model.js';
 import { createPlanView, profileSql, elapsed, profileColors } from './explore/profile.js';
 import { vscodeApi } from './vscode-api.js';
+import { createOnScreen, createRun } from './results.js';
+import { createBox } from './sqlbox.js';
 import { statements, statementAt, errorOffset, setVariable, variablesIn, literal } from './querytext.js';
 
 const $ = id => document.getElementById(id);
@@ -45,20 +47,17 @@ let engine = null;
 let engineReady = null;      // resolves when engine.init() has finished; gates every use of it
 let lakehouse = null;        // { workspace, item }
 let activeSqlName = null;    // the selected table's SQL name (ws.lakehouse.schema.table)
-// The SQL behind what is on screen (a query's, a table's first rows, a file's preview): what
-// Profile and Export work from.
-let currentSql = '';
+// What the pane shows (results.js). Its SQL is a query's, a table's first rows', a file's preview's: what Profile and
+// Export work from. Its doc is whether THIS result's source could be a document at all: shape alone is not enough, as
+// a one-column, one-row parquet is still a table. Set per query by runQuery.
+const onScreen = createOnScreen();
 // How the last runQuery or showPlan went, for the box: its error, and whether the SQL run was a
 // semantic model's compiled SQL (positions are not the box's).
 let lastRun = { error: null, rewritten: false };
 let activeFile = null;       // the file behind it, when a file is what was opened
-let lastResult = null;       // { fields, rows } for CSV export
 let docMode = 'pretty';      // Pretty | Raw for a document result; a session preference
 let docSeq = 0;              // a slow renderer import must not paint over a newer result
-// Whether THIS result's source could be a document at all. Shape alone is not enough:
-// a one-column, one-row parquet is still a table. Set per query by runQuery.
-let docAllowed = true;
-let docSourceExt = '';           // ...and which file it came from, when it came from one
+let docSourceExt = '';           // which file the result came from, when it came from one
 let activeDocEligible = false;   // the same two answers for the loaded table/file
 let activeDocExt = '';
 let activeInfo = null;       // the selected TABLE's info object — what the Stats tab renders
@@ -124,19 +123,19 @@ function wireUi() {
   };
   $('pivotBtn').onclick = openPivot;
   $('csvBtn').onclick = saveActive;
-  $('resultPick').onchange = () => { const r = runResults && runResults[Number($('resultPick').value)]; if (r) showRunResult(r); };
+  $('resultPick').onchange = () => { if (lastRunOf) showRunResult(lastRunOf, Number($('resultPick').value)); };
   $('runBtn').onclick = () => runBox();
   $('planBtn').onclick = () => runBox({ plan: true });
   $('saveQueryBtn').onclick = saveBox;
   $('sqlEditor').addEventListener('keydown', onBoxKey);
-  $('sqlEditor').addEventListener('input', () => { keepDraft(); setBoxSaved(); });
+  $('sqlEditor').addEventListener('input', () => { box.keepDraft(); drawSave(); });
   $('profileBtn').onclick = profileResult;
   $('chartBtn').onclick = toggleChart;
   $('docPretty').onclick = () => {
-    if (docMode === 'pretty' || !lastResult) return;
+    if (docMode === 'pretty' || !onScreen.res) return;
     docMode = 'pretty';
     // The document as the query gave it: a sorted grid must not reorder its lines.
-    showDoc('doc' in lastResult ? lastResult.doc : docOf(lastResult));
+    showDoc('doc' in onScreen.res ? onScreen.res.doc : docOf(onScreen.res));
   };
   $('docRaw').onclick = () => {
     docMode = 'raw';
@@ -169,7 +168,7 @@ async function startEngine() {
   await engineReady;
   let landingFailed = false;
   // Not when a query from the box got here first: its result is what was asked for.
-  if (README_SQL && !currentSql && selSeq === before) landingFailed = !await runQuery({ sql: README_SQL });
+  if (README_SQL && !onScreen.sql && selSeq === before) landingFailed = !await runQuery({ sql: README_SQL });
   // A click while the welcome page was loading owns the status bar (and cancelled it).
   if (selSeq !== before || activeTableRef || activeFile || modelView) return;
   setStatus('DuckDB ready — pick a table in the OneLake sidebar, or write SQL in the box.' +
@@ -192,7 +191,25 @@ let runSeq = 0;
 // back before anything of the new one is opened. False when a newer click moved on while
 // this one waited: its table belongs to a lakehouse no longer on screen, so it opens nothing.
 let goSeq = 0;
-// A Refresh under way (the 'reset' message): what is opened next waits for it, or the reset's end would
+// Whether this tab shows what it was opened on. The host brings the tab forward for a click on that (panel.js
+// revealTab), and has it opened here again when a query has taken its place, or a Refresh has made it old.
+let shows = true, outOfDate = false;
+function showing(on) {
+  if (on) outOfDate = false;
+  if (on === shows) return;
+  shows = on;
+  vs.postMessage({ type: 'showing', on });
+}
+// Why a message that would put something else on screen is not followed, or null.
+function keepsScreen(m) {
+  if (modelView && modelView.dirty()) return 'This model\'s text has changes that are not saved: save them (Ctrl+S), or undo them, first.';
+  if (!m.again) return null;
+  // Its text may have been written in since: the box holds it, and the file is a Save away.
+  if (box.file && box.file.path === m.path) return '';
+  if (shows && !outOfDate) return '';
+  return running ? 'A query is running in this tab: stop it, or wait for it, to see what the tab was opened on.' : null;
+}
+// A reset under way (Clear Cached OneLake Data): what is opened next waits for it, or the reset's end would
 // let go of what that open made.
 let resetting = null;
 async function goToLakehouse(workspace, item) {
@@ -213,7 +230,7 @@ function leaveLakehouse(opts) {
   closeModelView();
   closeDb();
   ++selSeq;                     // a load still under way belongs to the lakehouse being left
-  currentSql = '';
+  onScreen.sql = '';
   activeFile = null;
   setActiveStats(null);
   activeTableRef = null; tableStage = 'none';
@@ -380,8 +397,6 @@ function closeModelView() {
   modelView = null;
   $('modelView').hidden = true;
   $('modelView').closest('section').classList.remove('modelOpen');
-  // The host keeps a model's tab as that model's while it shows it (panel.js revealTab).
-  vs.postMessage({ type: 'model-closed' });
 }
 
 // A .bim from Files/ (read through the host), or the .yaml the extension downloaded from
@@ -440,6 +455,8 @@ async function openModelView(file, text = null, { fromOneLake = text == null, op
         }));
       } : null,
       run: runModelSql,
+      // What its tables hold now: a result kept is of these snapshots, and no later ones.
+      dataAt: () => engine.tableMeta(Object.values(m.lakeTables || {})),
       cancel: () => engine.cancelLoad(),
       echarts: loadEcharts,
       worldMap: loadWorldMap,
@@ -472,19 +489,18 @@ async function openModelView(file, text = null, { fromOneLake = text == null, op
           lakehouse: String(lh.item).replace(/\.[^.]+$/, ''),
           columnsOf: (schema, table) => engine.tableFields(lh, { schema, table }),
         });
-        await engine.saveFileText({ workspace: lh.workspace, path: file.viewFile, text: edited });
+        const newer = await saveOver({ workspace: lh.workspace, path: file.viewFile, text: edited, was: file.viewText });
         await openFabricView({ path: file.path }, file.modelName, { openOnText: true });
-        setStatus(`Saved ${file.viewFile.split('/').pop()}. Publish makes Fabric's model of it.`, 'ok');
+        setStatus(newer != null ? `${file.viewFile.split('/').pop()}, as it is now.` : `Saved ${file.viewFile.split('/').pop()}. Publish makes Fabric's model of it.`, 'ok');
       } : undefined)
       : !file.systemView && !file.modelWorkspace && (fromOneLake || file.localWorkspace)
         ? async edited => {
           // A text that doesn't open as a model is not written: the file stays one that opens.
           await semantic.checkModel(file.name, edited);
-          await engine.saveFileText(fromOneLake ? { workspace: lakehouse.workspace, path: file.path, text: edited }
-            : { disk: file.path, text: edited });
+          const newer = await saveOver({ ...(fromOneLake ? { workspace: lakehouse.workspace, path: file.path } : { disk: file.path }), text: edited, was: bim });
           // The model again, from what was saved, on its file.
-          await openModelView(file, edited, { fromOneLake, openOnText: true });
-          setStatus(`Saved ${file.name}.`, 'ok');
+          await openModelView(file, newer ?? edited, { fromOneLake, openOnText: true });
+          setStatus(newer != null ? `${file.name}, as it is now.` : `Saved ${file.name}.`, 'ok');
         }
         : undefined,
     });
@@ -626,7 +642,7 @@ async function selectImage(file) {
   $('activeTable').textContent = file.name;
   activeFile = file;
   activeDocExt = '';
-  currentSql = '';
+  onScreen.sql = '';
   setActiveStats(null);
   activeTableRef = null; tableStage = 'none';
   activeDocEligible = false;
@@ -691,7 +707,7 @@ function showDbOverview() {
   activeFile = file;
   activeSqlName = null;
   activeTableRef = null; tableStage = 'none';
-  currentSql = '';
+  onScreen.sql = '';
   setActiveStats(null);
   clearResults();
   $('dbOverview').innerHTML = dbOverviewHtml(info.dbCatalog,
@@ -719,8 +735,8 @@ function selectDbObject(o) {
   setActiveStats(null);
   setActiveStats({ label: o.name, db: o, stats: {}, columns: o.columns });
   showStats();
-  currentSql = previewSql(o.sqlName, false);
-  offerInBox(currentSql);
+  onScreen.sql = previewSql(o.sqlName, false);
+  offerInBox(onScreen.sql);
   setBusy(false);
   db.browser.select(o.id);
   setStatus(`${o.sqlName} — from the file's catalog, no rows read. Open Data for the first rows.`);
@@ -734,17 +750,17 @@ async function peekDbObject(o) {
   const ok = await runQuery({ sql: previewSql(o.sqlName, false), doc: false });
   if (!ok || my !== selSeq) return;
   tableStage = 'peek';
-  currentSql = `SELECT * FROM ${o.sqlName}`;
-  setStatus(`The first ${lastResult.rows.length} row(s). Query the whole table in the box.`);
+  onScreen.sql = `SELECT * FROM ${o.sqlName}`;
+  setStatus(`The first ${onScreen.res.rows.length} row(s). Query the whole table in the box.`);
 }
 
 // A name from the tree, at the box's cursor. What the box was only offered goes: nothing typed there.
 function insertDbName(name) {
-  const box = showBox();
-  box.focus();
-  if (box.value === offered) box.select();
-  typeInBox(box, name);
-  keepDraft();
+  const editor = showBox();
+  editor.focus();
+  if (editor.value === offered) editor.select();
+  typeInBox(editor, name);
+  box.keepDraft();
 }
 
 // ---------------------------------------------------------------------------
@@ -761,7 +777,7 @@ async function selectTable(t) {
   activeDocEligible = false;    // a table, whatever shape the preview comes back
   activeDocExt = '';
   activeSqlName = null;
-  currentSql = '';
+  onScreen.sql = '';
   activeTableRef = t;
   tableStage = 'none';
   // The previous table's rows must not sit on screen under the new table's name.
@@ -782,8 +798,8 @@ async function selectTable(t) {
     showStats();                    // statistics are the landing view for a table
     setViewTabs();
     // Not run: Profile and Export read the rows by it, and the box starts from it.
-    currentSql = activeSqlName ? previewSql(activeSqlName, false) : '';
-    if (currentSql) offerInBox(currentSql);
+    onScreen.sql = activeSqlName ? previewSql(activeSqlName, false) : '';
+    if (onScreen.sql) offerInBox(onScreen.sql);
     setStatus(engine.describeLoad(info));
     if (rowsOutOfReach === t) {
       setStatus('Offline, and none of this table\'s rows have been read here, so it has no Data tab.');
@@ -833,16 +849,16 @@ async function peekIntoView() {
     const out = await engine.peekTable(lakehouse, activeTableRef);
     if (stale()) return;
     tableStage = 'peek';
-    docAllowed = false;             // a peek is a table, whatever shape it comes back
+    onScreen.doc = false;             // a peek is a table, whatever shape it comes back
     // A copy: the grid sorts its rows in place, and `out` is the peek kept for the next click.
     const shown = { ...out, rows: out.rows.slice() };
     renderResults(shown);           // this lands the pane in the Data view by itself
     // These rows are on screen like any others. Export and Profile go by the query, the whole table.
-    lastResult = shown;
-    if (activeSqlName) currentSql = `SELECT * FROM ${activeSqlName}`;
+    onScreen.res = shown;
+    if (activeSqlName) onScreen.sql = `SELECT * FROM ${activeSqlName}`;
     $('chartBtn').disabled = !out.rows.length;
-    $('csvBtn').disabled = !out.rows.length || !currentSql;
-    $('profileBtn').disabled = !out.rows.length || !currentSql;
+    $('csvBtn').disabled = !out.rows.length || !onScreen.sql;
+    $('profileBtn').disabled = !out.rows.length || !onScreen.sql;
     reportOpened('rows', $('activeTable').textContent, Date.now() - t0);
     setStatus(`The first ${out.rows.length} row(s). Query the whole table in the box.`);
   } catch (e) {
@@ -893,7 +909,7 @@ async function showPlan(text) {
   text = String(text || '').trim();
   if (!text) { setStatus('Write a query to plan it.'); return false; }
   if (planning) { setStatus('A plan is still being measured: wait for it, then plan again.', 'warn'); return false; }
-  currentSql = text;
+  onScreen.sql = text;
   setStatus('Planning…');
   const my = selSeq;
   holdPlan(true);
@@ -960,7 +976,7 @@ let stops = 0;     // presses of Stop: one before a statement reaches the host h
 // `summarize`: SUMMARIZE of this query instead (Profile), of the SQL it compiles to.
 async function runQuery({ sql, doc = true, ext = '', summarize = null } = {}) {
   sql = String(summarize != null ? `SUMMARIZE ${summarize}` : sql ?? '');
-  currentSql = sql;
+  onScreen.sql = sql;
   lastRun = { error: null, rewritten: false };
   running++;
   // A click in the tree outranks a query already on its way — the welcome page's, above
@@ -971,7 +987,7 @@ async function runQuery({ sql, doc = true, ext = '', summarize = null } = {}) {
   const my = selSeq, run = ++runSeq, stopsAtStart = stops;
   const stale = () => my !== selSeq || run !== runSeq;
   setBusy(true, { stoppable: true });
-  docAllowed = doc;
+  onScreen.doc = doc;
   docSourceExt = ext;
   let t0 = performance.now();
   // Said at once, and counted, by the page alone: however long the host takes to answer, a click
@@ -1004,15 +1020,15 @@ async function runQuery({ sql, doc = true, ext = '', summarize = null } = {}) {
     }
     if (stale()) return false;
     // After the check: a run that was replaced while it compiled must not leave its SQL as the tab's.
-    if (summarize != null) currentSql = statementSql;
-    if (model) docAllowed = false;
+    if (summarize != null) onScreen.sql = statementSql;
+    if (model) onScreen.doc = false;
     lastRun.rewritten = !!model;
     t0 = performance.now();
     if (stops !== stopsAtStart) throw Object.assign(new Error('Stopped'), { cancelled: true });
     const res = await engine.runSql(statementSql, { onRows });
     if (stale()) return false;
     renderResults(res);
-    lastResult = res;
+    onScreen.res = res;
     const ms = Math.round(performance.now() - t0);
     // Every row held is in the grid (grid.js draws only those in view); res.truncated means there
     // are more than it holds. Export… runs the query again, so it still writes every row.
@@ -1037,8 +1053,6 @@ async function runQuery({ sql, doc = true, ext = '', summarize = null } = {}) {
       setStatus(stoppedNote(e));
       return false;
     }
-    // The engine started again under the tab: its variables went with its session.
-    if (e.sessionCleared) variables.clear();
     // The whole message, where it can wrap: the status line holds one line of it.
     clearResults(e.message, { error: true });
     lastRun.error = e.message;
@@ -1081,58 +1095,55 @@ function clearResults(hint = '', { error = false } = {}) {
   $('resultsHint').hidden = !hint;
   $('resultsHint').textContent = hint;
   $('resultsHint').classList.toggle('error', error);
-  lastResult = null;
+  onScreen.res = null;
   $('csvBtn').disabled = true;
   $('profileBtn').disabled = true;
   if (!pickingResult) hideRunPick();
   setSaveLabel();
 }
 
-// A run of several statements: what each one showed, so the run's selector shows it again. Anything else that takes
-// the pane (another run, a tree click, Plan) clears it away. The last KEEP_RESULTS results are held.
-const KEEP_RESULTS = 30;
-let runResults = null, pickingResult = false;
+// A run of several statements (results.js): what each one showed, so the run's selector shows it again. Anything else
+// that takes the pane (another run, a tree click, Plan) clears it away.
+let lastRunOf = null, pickingResult = false;
 function hideRunPick() {
-  runResults = null;
+  lastRunOf = null;
   $('runBar').hidden = true;
   $('resultPick').replaceChildren();
 }
 const statusType = el => ['error', 'warn', 'ok'].find(c => el.classList.contains(c)) || '';
 function showRunPick(ran) {
-  if (ran.length < 2) return;
-  ran.forEach((r, i) => { if (i < ran.length - KEEP_RESULTS) r.res = undefined; });
-  runResults = ran;
-  $('resultPick').replaceChildren(...ran.map((r, i) => {
-    const head = r.sql.replace(/\s+/g, ' ').trim();
-    const what = r.res === undefined ? 'result not kept' : r.res ? `${r.res.rows.length.toLocaleString('en')} row(s)` : r.type === 'error' ? 'error' : 'stopped';
+  if (ran.list.length < 2) return;
+  lastRunOf = ran;
+  $('resultPick').replaceChildren(...ran.list.map((r, i) => {
     const option = document.createElement('option');
     option.value = String(i);
-    option.textContent = `${i + 1} · ${head.length > 60 ? `${head.slice(0, 60)}…` : head} · ${what}`;
-    option.title = head.slice(0, 500);
+    option.textContent = ran.label(i);
+    option.title = r.sql.trim().slice(0, 500);
     return option;
   }));
-  $('resultPick').value = String(ran.length - 1);
+  $('resultPick').value = String(ran.list.length - 1);
   $('runBar').hidden = false;
 }
-function showRunResult(r) {
+function showRunResult(ran, i) {
+  let r;
   pickingResult = true;
   try {
-    if (r.res) {
-      renderResults(r.res);
-      lastResult = r.res;
-      $('csvBtn').disabled = r.res.rows.length === 0;
-      $('profileBtn').disabled = r.res.rows.length === 0 || /^\s*summarize\b/i.test(r.sql);
-      $('chartBtn').disabled = r.res.rows.length === 0;
-    } else {
-      clearResults(r.res === undefined ? `(only the last ${KEEP_RESULTS} results are kept)` : (r.error || '(no result — query stopped)'), { error: r.type === 'error' });
-    }
+    const had = ran.list[i];
+    onScreen.doc = had.doc;
+    if (had.res) renderResults(had.res);
+    else clearResults(had.res === undefined ? '(only the last results of a run are kept)' : (had.error || '(no result — query stopped)'), { error: had.type === 'error' });
+    r = ran.show(i, onScreen);
+    $('csvBtn').disabled = !r.any;
+    $('profileBtn').disabled = !r.profile;
+    $('chartBtn').disabled = !r.any;
+    setSaveLabel();
   } finally { pickingResult = false; }
   setStatus(r.status, r.type);
 }
 
 // The document a result holds, or null: read_text()'s one cell, or a text file's lines.
 function docOf(res) {
-  if (!docAllowed || !res) return null;
+  if (!onScreen.doc || !res) return null;
   return isDocResult(res) ? res.rows[0][res.fields[0]] : textLinesDoc(res);
 }
 
@@ -1385,7 +1396,7 @@ async function loadHistory(more = false) {
 function onDataTab() {
   if (viewMode === 'data') return;
   // A query's results already under Stats are put back as they were, not replaced by a peek.
-  if (tableStage === 'stats' && activeTableRef && !lastResult) { peekIntoView(); return; }
+  if (tableStage === 'stats' && activeTableRef && !onScreen.res) { peekIntoView(); return; }
   showData();
 }
 
@@ -1431,6 +1442,7 @@ async function openPivot() {
       tmsl: modelOf(m.compiler.describe(), { derived: m.derived }), compiler: m.compiler,
       pages: ['pivot'], stateKey: `pivot.${sqlName}`,
       run: runModelSql,
+      dataAt: () => engine.tableMeta([sqlName]),
       cancel: () => engine.cancelLoad(),
       echarts: loadEcharts,
       worldMap: loadWorldMap,
@@ -1603,7 +1615,7 @@ function historyHtml(info, hist) {
 // byte for byte, straight from OneLake.
 // ---------------------------------------------------------------------------
 function saveIsFile() {
-  return !!(activeFile && (imageUrl || (lastResult && docOf(lastResult) != null)));
+  return !!(activeFile && (imageUrl || (onScreen.res && docOf(onScreen.res) != null)));
 }
 
 function setSaveLabel() {
@@ -1620,7 +1632,7 @@ async function saveActive() {
   const btn = $('csvBtn');
   btn.disabled = true;
   // What was on screen: a click elsewhere meanwhile has set the button for what is there now.
-  const shown = lastResult, image = imageUrl;
+  const before = onScreen.res, image = imageUrl;
   try {
     const saved = saveIsFile()
       ? await engine.saveOneLakeFile(lakehouse, activeFile)
@@ -1629,13 +1641,15 @@ async function saveActive() {
   } catch (e) {
     setStatus('Save failed: ' + e.message, 'error');
   } finally {
-    if (lastResult === shown && imageUrl === image) btn.disabled = false;
+    if (onScreen.res === before && imageUrl === image) btn.disabled = false;
   }
 }
 
 // A query from the box: the panel is the query's now, not the last table's or file's. A query
 // names its tables workspace.lakehouse.schema.table, so it runs as it is, whatever was selected.
 function enterQuery(title) {
+  // A database file stays beside its queries; anything else opened here is off the screen now.
+  if (!db) showing(false);
   closeModelView();
   ++selSeq;                     // whatever was loading for the last click stands down
   engine.cancelLoad();
@@ -1651,37 +1665,16 @@ function enterQuery(title) {
 }
 
 // The SQL box: written, run and saved here, so a query never opens a .sql file, and nothing else
-// in VS Code has a say in it. It holds one query: the saved one it came from, when it did.
-let activeQuery = null;
-// Or the .sql file it came from, from disk ({ disk }) or a lakehouse's Files/ ({ workspace, path }), with its
-// name: Save writes the box back over it, and it is no saved query.
-let boxFile = null;
-function setBoxFile(file) {
-  boxFile = file;
-  const b = $('saveQueryBtn');
+// in VS Code has a say in it. It holds one query (sqlbox.js): the saved one or the .sql file it came from, when it did.
+const box = createBox({ text: () => $('sqlEditor').value, saveDraft: d => { if (engine) engine.saveDraft(d).catch(() => {}); } });
+// Save is off while the box holds what is saved, so a save shows it took.
+function drawSave() {
+  const b = $('saveQueryBtn'), { file } = box;
   b.textContent = file ? 'Save' : 'Save Query';
   b.title = file ? `Write the box's SQL back to ${file.name} (Ctrl+S)` : "Keep the box's SQL under Queries in the OneLake sidebar (Ctrl+S)";
-}
-// The text as last saved, or as the file or the saved query it came from: Save is off while the box holds it, so a
-// save shows it took. null: nothing is saved of what is there (a new query, a table's SQL).
-let boxSaved = null;
-function setBoxSaved(text = undefined) {
-  if (text !== undefined) boxSaved = text;
-  $('saveQueryBtn').disabled = boxSaved != null && $('sqlEditor').value === boxSaved;
+  b.disabled = box.isSaved();
 }
 const sameName = (a, b) => a != null && String(a).toLowerCase() === String(b).toLowerCase();
-function nameBoxQuery(name) {
-  activeQuery = name;
-  keepDraft();
-}
-// Kept by the host, so it comes back with the next panel, in the next window too.
-let draftTimer = null;
-function keepDraft() {
-  clearTimeout(draftTimer);
-  draftTimer = setTimeout(() => {
-    if (engine) engine.saveDraft({ sql: $('sqlEditor').value, name: activeQuery }).catch(() => {});
-  }, 500);
-}
 // The box on screen, with whatever covers it put away.
 function showBox() {
   closeModelView();
@@ -1694,60 +1687,52 @@ function typeInBox(box, text) {
   box.focus();
   if (!document.execCommand('insertText', false, text)) box.setRangeText(text, box.selectionStart, box.selectionEnd, 'end');
 }
-function putInBox(sql) {
-  const box = showBox();
-  box.focus();
-  box.select();
-  typeInBox(box, sql);
-  clearTimeout(draftTimer);     // what was put here isn't a draft to keep
-  nameBoxQuery(null);
-  setBoxFile(null);
-  setBoxSaved(null);
-  box.setSelectionRange(0, 0);
+function putInBox(sql, held = {}) {
+  const editor = showBox();
+  editor.focus();
+  editor.select();
+  typeInBox(editor, sql);
+  box.hold(held);               // what was put here isn't a draft to keep
+  drawSave();
+  editor.setSelectionRange(0, 0);
 }
 // What was clicked, as SQL to start from: a click isn't a request to type, so the cursor stays where
 // it is, and it never replaces what someone wrote. Nor is it a draft to keep.
 let offered = '';
 function offerInBox(sql) {
-  const box = $('sqlEditor');
-  if (box.value.trim() && box.value !== offered) return;
-  box.value = offered = sql;
-  activeQuery = null;
-  setBoxFile(null);
-  setBoxSaved(null);
+  const editor = $('sqlEditor');
+  if (editor.value.trim() && editor.value !== offered) return;
+  editor.value = offered = sql;
+  box.hold();
+  drawSave();
 }
-// `file`: the .sql file the text is, which Save writes back (setBoxFile).
+// `file`: the .sql file the text is, which Save writes back. A file's text, or a saved query's (named), is saved already.
 function openInBox(sql, name, file = null) {
-  putInBox(sql);
-  nameBoxQuery(file ? null : name);
-  setBoxFile(file);
-  // A file's text, or a saved query's (named), is saved already.
-  setBoxSaved(file || name ? $('sqlEditor').value : null);
+  putInBox(sql, { name, file, saved: !!(file || name) });
   $('activeTable').textContent = name ? `Query: ${name}` : 'Query';
   setStatus(name ? `${name} — Run ▶ (Ctrl+Enter) to run it.` : 'Run ▶ (Ctrl+Enter) runs the statement under the cursor.');
 }
 let leavingBox = false;
 function onBoxKey(e) {
-  const box = e.target;
   if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') { e.preventDefault(); runBox(); }
   else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 's') { e.preventDefault(); saveBox(); }
   else if (e.key === 'Tab' && !e.shiftKey) {
     // Tab indents here, so Esc then Tab is how the keyboard leaves the box.
     if (leavingBox) { leavingBox = false; return; }
     e.preventDefault();
-    typeInBox(box, '  ');
-    keepDraft();
+    typeInBox(e.target, '  ');
+    box.keepDraft();
   }
   leavingBox = e.key === 'Escape';
 }
 // The selection when there is one, else the statement under the cursor: { start, end }.
 function boxStatement() {
-  const box = $('sqlEditor'), text = box.value;
-  if (box.selectionStart !== box.selectionEnd) {
-    const span = { start: box.selectionStart, end: box.selectionEnd };
+  const editor = $('sqlEditor'), text = editor.value;
+  if (editor.selectionStart !== editor.selectionEnd) {
+    const span = { start: editor.selectionStart, end: editor.selectionEnd };
     return text.slice(span.start, span.end).trim() ? span : null;
   }
-  return statementAt(statements(text), box.selectionStart);
+  return statementAt(statements(text), editor.selectionStart);
 }
 // The query variables this tab has set, by lower-cased name. DuckDB holds their values, in the tab's session: SET
 // VARIABLE goes to it as written, and getvariable('name') or $name reads it there. One never set is asked for the
@@ -1767,28 +1752,29 @@ async function askUnsetVariables(sql) {
 // A Stop ends the tab's session when it held anything (engine-host.js tabSession), and its variables with it.
 function stoppedNote(e) {
   if (!e.sessionCleared) return 'Stopped.';
-  variables.clear();
   return "Stopped. This tab's temp tables and variables were cleared.";
 }
+let boxRuns = 0;
 async function runBox({ plan = false } = {}) {
-  const box = $('sqlEditor'), text = box.value;
+  const text = $('sqlEditor').value;
   const span = boxStatement();
   if (!span) { setStatus('Nothing here to run: write a statement, or put the cursor in one.'); return; }
   // A selection can hold several statements: each runs in turn, in order, and the run stops at the first that
   // fails, with the cursor on it. What the last one answers is on screen.
   const parts = statements(text.slice(span.start, span.end)).map(p => ({ start: span.start + p.start, end: span.start + p.end }));
-  if (parts.length <= 1) return runOne(parts[0] || span, { plan, text });
+  if (parts.length <= 1) { ++boxRuns; return runOne(parts[0] || span, { plan, text }); }
   if (plan) { setStatus('Plan shows one statement: put the cursor in one, or select only that one.', 'warn'); return; }
   const t0 = performance.now();
-  // What each statement showed: its result, or its error, and its status line.
-  const ran = [];
+  const ran = createRun(), mine = ++boxRuns;
   let all = true;
   try {
     for (let i = 0; i < parts.length; i++) {
       stepNote = `${i + 1}/${parts.length}`;
       const ok = await runOne(parts[i], { text });
+      // A click, or another run, took the pane meanwhile: what is on it isn't this run's to describe.
+      if (mine !== boxRuns || paneMoved()) return;
       const status = $('status');
-      ran.push({ sql: text.slice(parts[i].start, parts[i].end), res: ok ? lastResult : null, status: status.textContent,
+      ran.add({ sql: text.slice(parts[i].start, parts[i].end), res: ok ? onScreen.res : null, doc: onScreen.doc, status: status.textContent,
                  type: statusType(status), error: ok ? null : lastRun.error });
       if (!ok) { all = false; break; }
     }
@@ -1799,13 +1785,16 @@ async function runBox({ plan = false } = {}) {
     const took = ms < 1000 ? `${Math.round(ms)} ms` : ms < 60_000 ? `${(ms / 1000).toFixed(1)} s` : `${Math.floor(ms / 60_000)} min ${Math.round((ms % 60_000) / 1000)} s`;
     const status = $('status');
     status.textContent = status.title = `${status.textContent} · all ${parts.length} in ${took}`;
-    ran[ran.length - 1].status = status.textContent;
+    ran.list[ran.list.length - 1].status = status.textContent;
   }
   showRunPick(ran);
 }
+// The selection the box's last statement ran under: another since then has the pane.
+let boxSeq = 0;
+const paneMoved = () => boxSeq !== selSeq;
 // One statement of the box, `span` of `text`: true when it ran.
 async function runOne(span, { plan = false, text }) {
-  const box = $('sqlEditor');
+  const editor = $('sqlEditor');
   const written = text.slice(span.start, span.end);
   try {
     if (!await askUnsetVariables(written)) { setStatus('Cancelled: the query needs that variable.'); return false; }
@@ -1814,7 +1803,8 @@ async function runOne(span, { plan = false, text }) {
     const set = setVariable(written);
     // Before anything is cancelled: this Plan would be refused, and would have stopped the one under way.
     if (plan && planning) { setStatus('A plan is still being measured: wait for it, then plan again.', 'warn'); return false; }
-    enterQuery(activeQuery);
+    enterQuery(box.name);
+    boxSeq = selSeq;
     // EXPLAIN [ANALYZE] written in the box is Plan: the profile and the tree, not two columns of text.
     // One with options, EXPLAIN (FORMAT json) …, runs as written: its text is what was asked for.
     const explain = /^\s*EXPLAIN(?:\s+ANALY[SZ]E)?\s+(?!\()/i.exec(sql);
@@ -1827,9 +1817,9 @@ async function runOne(span, { plan = false, text }) {
     // The cursor goes where DuckDB says the error is, as the statement is written. Not a
     // selection: the next Ctrl+Enter runs the statement again, not one word of it.
     // One of several with no place in it said: the statement's start.
-    if (!ok && lastRun.error && box.value === text) {
+    if (!ok && lastRun.error && editor.value === text) {
       const at = lastRun.rewritten ? null : errorOffset(lastRun.error, written);
-      if (at != null || stepNote) { box.focus(); box.setSelectionRange(span.start + (at || 0), span.start + (at || 0)); }
+      if (at != null || stepNote) { editor.focus(); editor.setSelectionRange(span.start + (at || 0), span.start + (at || 0)); }
     }
     return ok;
   } catch (e) {
@@ -1842,11 +1832,14 @@ async function runOne(span, { plan = false, text }) {
 async function saveBox() {
   const sql = $('sqlEditor').value;
   if ($('saveQueryBtn').disabled) return;   // saved already: Ctrl+S has nothing to do
-  if (boxFile) {
-    const { name, ...where } = boxFile;
+  if (box.file) {
+    const { name, ...where } = box.file, file = box.file;
     try {
-      await engine.saveFileText({ ...where, text: sql });
-      setBoxSaved(sql);
+      const newer = await saveOver({ ...where, text: sql, was: box.saved });
+      if (box.file !== file) return;       // another file is in the box by now
+      if (newer != null) { openInBox(newer, name.replace(/\.sql$/i, ''), file); setStatus(`${name}, as it is now.`, 'ok'); return; }
+      box.saved = sql;
+      drawSave();
       setStatus(`Saved ${name}.`, 'ok');
     } catch (e) {
       setStatus(`Could not save ${name}: ${e.message}`, 'error');
@@ -1855,14 +1848,24 @@ async function saveBox() {
   }
   if (!sql.trim()) { setStatus('Nothing to save: write a query first.'); return; }
   try {
-    const saved = await engine.saveQuery(activeQuery || '', sql);
-    nameBoxQuery(saved.name);
-    setBoxSaved(sql);
+    const saved = await engine.saveQuery(box.name || '', sql);
+    box.name = saved.name;
+    box.saved = sql;
+    box.keepDraft();
+    drawSave();
     if ($('activeTable').textContent.startsWith('Query')) $('activeTable').textContent = `Query: ${saved.name}`;
     setStatus(`Saved as ${saved.name} under Queries.`, 'ok');
   } catch (e) {
     setStatus('Could not save the query: ' + e.message, 'error');
   }
+}
+// A file's text written back over it. `was` is its text as it was opened: when the file has changed since, the host asks.
+// Answers null once written, or the file's newer text when that was taken instead.
+async function saveOver(what) {
+  const r = await engine.saveFileText(what);
+  if (r && r.reload != null) return r.reload;
+  if (r && r.saved === false) throw new Error('it changed since it was opened, and it was left as it is');
+  return null;
 }
 
 // Chart: the rows on screen drawn (chart.js), in place of the grid until Show Rows.
@@ -1889,7 +1892,7 @@ async function toggleChart() {
     showUnderChart();
     return;
   }
-  if (!lastResult || !lastResult.rows.length) return;
+  if (!onScreen.res || !onScreen.res.rows.length) return;
   const seq = ++chartSeq;
   underChart = { doc: !$('docView').hidden, docBar: $('docBar').hidden };
   $('chartView').hidden = false;
@@ -1899,7 +1902,7 @@ async function toggleChart() {
   $('docBar').hidden = true;
   $('chartBtn').textContent = 'Show Rows';
   try {
-    const c = await mountChart($('chartView'), lastResult, { echarts: loadEcharts, css: pageCss, say: t => setStatus(t, 'ok') });
+    const c = await mountChart($('chartView'), onScreen.res, { echarts: loadEcharts, css: pageCss, say: t => setStatus(t, 'ok') });
     if (seq !== chartSeq) { c.destroy(); return; }
     chart = c;
   } catch (e) {
@@ -1916,20 +1919,20 @@ new MutationObserver(() => { if (chart) { hideChart(); showUnderChart(); toggleC
 // place of the result; running the query again puts it back. A semantic model's query is
 // profiled as the SQL it compiles to.
 async function profileResult() {
-  if (!currentSql) return;
+  if (!onScreen.sql) return;
   const title = ($('activeTable').textContent || '').replace(/^(Query|Profile): /, '');
   $('activeTable').textContent = `Profile: ${title || 'query'}`;
-  await runQuery({ summarize: currentSql, doc: false });
+  await runQuery({ summarize: onScreen.sql, doc: false });
 }
 
 // Export: the query on screen, every row (not the rows the page holds), to a file: the host
 // asks which format and where, and its DuckDB writes it. A semantic model's query is exported as
 // the SQL it compiles to.
 async function exportQuery() {
-  if (!currentSql) return null;
+  if (!onScreen.sql) return null;
   const name = ($('activeTable').textContent || 'query').replace(/^Query: /, '');
-  const model = await modelStats(() => semantic.statement(currentSql, null, { run: runStats, snapshots: engine.tableMeta }));
-  return engine.exportResult({ sql: model ? model.sql : currentSql, name });
+  const model = await modelStats(() => semantic.statement(onScreen.sql, null, { run: runStats, snapshots: engine.tableMeta }));
+  return engine.exportResult({ sql: model ? model.sql : onScreen.sql, name });
 }
 
 // ---------------------------------------------------------------------------
@@ -1982,13 +1985,14 @@ function setBusy(b, { stoppable = false } = {}) {
 // ---------------------------------------------------------------------------
 showVersion();
 wireUi();
-engine = createEngine({ onStatus: setStatus, onBoot: reportBoot, viewTag: cfg.viewTag, topRows: () => settings.selectTopRows, ...(cfg.maxRows ? { maxRows: cfg.maxRows } : {}) });
+// A session ended (a Stop, or the engine started again) took its variables with it, whatever became of the statement.
+engine = createEngine({ onSessionCleared: () => variables.clear(), onStatus: setStatus, onBoot: reportBoot, viewTag: cfg.viewTag, topRows: () => settings.selectTopRows, ...(cfg.maxRows ? { maxRows: cfg.maxRows } : {}) });
 // A pivot asks for as many rows as a result may keep (maxResultRows).
 if (cfg.maxRows) setRowCap(cfg.maxRows);
 engineReady = engine.init();
 if (cfg.draft) {
   $('sqlEditor').value = String(cfg.draft.sql || '');
-  nameBoxQuery(cfg.draft.name ? String(cfg.draft.name) : null);
+  box.hold({ name: cfg.draft.name ? String(cfg.draft.name) : null });
 }
 semantic.setTableNamer(list => engine.nameTables(list));
 // An Ossie dataset with no fields has its lakehouse table's columns, as Fabric gives it them.
@@ -2005,6 +2009,16 @@ startEngine().catch(e => {
 window.addEventListener('message', async e => {
   const m = e.data || {};
   try {
+    if (/^open-(?:table|file|model)$|^lakehouse-health$|^insert-sql$/.test(m.type)) {
+      const kept = keepsScreen(m);
+      if (kept != null) {
+        if (kept) setStatus(kept, 'warn');
+        // The host waits to hear that what it handed over is on screen.
+        if (m.type === 'open-model') reportOpened('file', String(m.name || 'model.yaml'), 0);
+        return;
+      }
+      if (m.type !== 'insert-sql') showing(true);
+    }
     if (m.type === 'open-table') {
       const t0 = Date.now();
       await openTable(m);
@@ -2014,7 +2028,6 @@ window.addEventListener('message', async e => {
       await openFile(m);
       reportOpened('file', basename(m.path), Date.now() - t0);
     }
-    // A Refresh: what this side holds about the old listings is suspect.
     // A semantic model the extension downloaded to this machine, handed over as text.
     else if (m.type === 'open-model') {
       const t0 = Date.now();
@@ -2043,22 +2056,27 @@ window.addEventListener('message', async e => {
     else if (m.type === 'lakehouse-health') await showLakehouseHealth(m);
     // Go to: a name, put at the cursor.
     else if (m.type === 'insert-sql') {
-      const box = showBox();
-      typeInBox(box, String(m.text ?? ''));
-      box.focus();
-      keepDraft();
+      const editor = showBox();
+      typeInBox(editor, String(m.text ?? ''));
+      editor.focus();
+      box.keepDraft();
     }
-    else if (m.type === 'query-renamed') { if (sameName(activeQuery, m.from)) nameBoxQuery(String(m.to)); }
-    else if (m.type === 'query-deleted') { if (sameName(activeQuery, m.name)) nameBoxQuery(null); }
+    else if (m.type === 'query-renamed') { if (sameName(box.name, m.from)) { box.name = String(m.to); box.keepDraft(); } }
+    else if (m.type === 'query-deleted') { if (sameName(box.name, m.name)) { box.forget(); drawSave(); } }
     else if (m.type === 'clear-variables') {
       const names = [...variables];
       variables.clear();
       for (const n of names) await engine.runSql(`RESET VARIABLE ${quoteName(n)}`).catch(() => {});
       setStatus(`${names.length} query variable(s) cleared.`, 'ok');
     }
+    // A Refresh: what this side keeps of tables and files is asked for again when it is next opened. What is on screen,
+    // what is running and what is being written stay.
+    else if (m.type === 'refreshed') { await engineReady; engine.refreshed(); outOfDate = true; }
+    // Clear Cached OneLake Data: everything of the old lakehouse goes.
     else if (m.type === 'reset') {
       await engineReady;
       // No lakehouse from the start, and a goToLakehouse already under way stands down.
+      outOfDate = true;
       const left = leaveLakehouse();
       lakehouse = null;
       ++goSeq;

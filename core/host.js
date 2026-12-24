@@ -270,10 +270,12 @@ function createHostMethods({ onelake, engine, onStatus = () => {}, saveFile = nu
     'host.saveFileText': async x => {
       if (!saveFileText) throw new Error('saving files is not available here');
       const text = String((x && x.text) ?? '');
+      // The file as it was opened, so one changed since is not written over unasked.
+      const was = x && x.was != null ? { was: String(x.was) } : {};
       if (x && x.disk) {
         const disk = String(x.disk);
         if (!SAVABLE.test(disk)) throw new Error(`${disk}: only a .sql, .bim or .yaml file is saved here`);
-        return saveFileText({ disk, text });
+        return saveFileText({ disk, text, ...was });
       }
       const path = strip((x && x.path) ?? '');
       const dots = path.split('/').some(s => s === '.' || s === '..');
@@ -284,7 +286,7 @@ function createHostMethods({ onelake, engine, onStatus = () => {}, saveFile = nu
       if (!x || !x.workspace || dots || (!view && (!SAVABLE.test(path) || !/^[^/]+\/Files\/./.test(path)))) {
         throw new Error(`${path || 'that file'}: only a .sql, .bim or .yaml file in a lakehouse's Files/, or a semantic view's .yaml, is saved to OneLake`);
       }
-      return saveFileText({ workspace: String(x.workspace), path, text });
+      return saveFileText({ workspace: String(x.workspace), path, text, ...was });
     },
     'host.saveDraft': async x => {
       if (saveDraft) await saveDraft({ sql: String((x && x.sql) ?? ''), name: x && x.name ? String(x.name) : null });

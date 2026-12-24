@@ -346,8 +346,30 @@ async function runMatrix() {
     await f.locator("#resultPick").selectOption("0");
     const first = await cell(/first_of_two/);
     check("picking the first shows its result and its line", /^1\/2 · /.test(first.status), first.status);
+    // Profile is of the result picked, not of the statement that ran last.
+    const profiled = await act(() => f.locator("#profileBtn").click());
+    check("Profile is of the one picked", /first_of_two/.test(profiled.table) && !/second_of_two/.test(profiled.table), profiled.table || profiled.status);
     await runIt("select 'alone' as w");
     check("a single statement after it has no selector", await f.locator("#runBar").isHidden());
+  });
+
+  await step("Refresh in the tree leaves a tab's result, its text and its query alone", async () => {
+    await runIt("select 616 as stays");
+    await drive("exec", { command: "onelakeStudio.refresh" });
+    await sleep(1500);
+    const s = await panelState();
+    check("the result is still there", /\b616\b/.test(s.table), s.table || s.status);
+    check("and the text", s.box === "select 616 as stays", s.box);
+  });
+
+  await step("Stop: a tab's variables go with its session, and the status line says so", async () => {
+    await runIt("SET VARIABLE e2e_gone = 1");
+    const f = await panel();
+    await setBox("select sum(hash(x)) from range(100000000000000) t(x)");
+    await f.locator("#runBtn").click();
+    await sleep(1500);
+    const r = await act(() => f.locator("#stopBtn").click());
+    check("it says what was cleared", /variables were cleared/.test(r.status), r.status);
   });
 
   await step("Run: SET VARIABLE and getvariable", async () => {
@@ -529,6 +551,14 @@ async function cachedRunMatrix({ saved, home, dbFile }) {
     check("the box's own tab has no Edit SQL", !await (await panel()).locator("#editSqlBtn").isVisible());
     check("offline, with none of its rows read, it has no Data tab", await (await panel()).locator("#viewData").isHidden());
     check("and it lands on Stats", await (await panel()).locator("#viewStats").isVisible());
+    // A query in its box takes its place; a click on the table brings the table back, in the same tab.
+    await runIt("select 717 as over_the_table");
+    check("a query puts the table's tabs away", await (await panel()).locator("#viewStats").isHidden());
+    await drive("exec", { command: "onelakeStudio.openTable", args: [{ workspace: WORKSPACE, item: "data.Lakehouse", schema: "dbo", table: "orders" }] });
+    await until("the table again", async () => (await panel()).locator("#viewStats").isVisible(), 30000);
+    const again = (await drive("state")).tabs;
+    check("in the tab it had", again.length === tabs.length, again.join(", "));
+    check("with what was typed still in the box", /over_the_table/.test((await panelState()).box), (await panelState()).box);
     const said = await runIt("select 7007 as here");
     check("a query there still shows its result", !isError(said) && await (await panel()).locator("#resultsTable").isVisible(), said.status);
   });

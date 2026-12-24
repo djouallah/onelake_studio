@@ -38,6 +38,8 @@ const QUICK_PEEK_ROWS = 1000;
 
 export function createEngine({
   onStatus = () => {},
+  // The tab's DuckDB session ended with what it kept: its variables and temporary tables.
+  onSessionCleared = () => {},
   // Called once per boot with a per-stage millisecond breakdown, printed beside the
   // engine host's own in the read log.
   onBoot = () => {},
@@ -108,7 +110,11 @@ export function createEngine({
   async function callHost(method, args = [], onBatch) {
     if (initPromise) await initPromise;
     try { return await host.call(method, args, onBatch); }
-    catch (e) { if (e && e.cancelled) throw cancelledError(); throw e; }
+    catch (e) {
+      if (e && e.sessionCleared) onSessionCleared();
+      if (e && e.cancelled) throw Object.assign(cancelledError(), e.sessionCleared ? { sessionCleared: true } : {});
+      throw e;
+    }
   }
 
   // The whole result of a statement: { fields: [{ name, type }], rows, numRows }.
@@ -205,6 +211,14 @@ export function createEngine({
     if (forget) { resolvedC.clear(); peekC.clear(); }
   }
 
+  // A Refresh: what is kept of a table is asked for again, and a file opened again is read as it is now. Nothing on
+  // screen or running is touched.
+  const oldFiles = new Set();
+  function refreshed() {
+    resolvedC.clear(); peekC.clear();
+    for (const key of loaded.keys()) oldFiles.add(key);
+  }
+
   // A DuckDB identifier for this key that no other key already owns. sanitizeIdent is
   // lossy — a/data.parquet, a-data.parquet and a.data.parquet all reduce to the same stem
   // — and CREATE OR REPLACE VIEW would silently repoint whichever got there first. viewNames is
@@ -236,6 +250,7 @@ export function createEngine({
     await cancelLoad();
     const gen = loadGen;
     const check = () => { if (gen !== loadGen) throw cancelledError(); };
+    if (oldFiles.delete(key)) { await release(key); check(); }
     if (loaded.has(key)) return loaded.get(key);
 
     const status = statusFor(gen);
@@ -640,7 +655,7 @@ export function createEngine({
   // A query variable's value, asked of the user: text, or null when dismissed.
   const askVariable = name => callHost("host.askVariable", [{ name }]);
 
-  return { init, reset, statTable, peekTable, rowsOutOfReach, deltaState, tableHealth, lakehouseHealth, deltaHistory,
+  return { init, reset, refreshed, statTable, peekTable, rowsOutOfReach, deltaState, tableHealth, lakehouseHealth, deltaHistory,
            loadFile, readFileBytes, saveText, saveOneLakeFile, runSql, describeLoad, fmtBytes, cancelLoad,
            semanticViews, semanticKeep, semanticViewFiles, publishView, tableFields, semanticOpen, offlineState, setOffline, nameTables, tableSnapshots, tableMeta, openTable, saveQuery, saveFileText, saveDraft, askVariable, copyText, exportResult, openDocument };
 }

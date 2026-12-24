@@ -22,6 +22,7 @@ const { existsSync } = require('node:fs');
 const { randomBytes } = require('node:crypto');
 const fsp = require('node:fs/promises');
 const { quoteIdent, sqlStr, tableRefs } = require('../core/sql');
+const { onSave } = require('../core/savefile');
 const { openPanel, setPanelTitle, nameActiveTab, closePanel, revealPanel, revealTab, panelOpen, onTabsChanged, postToPanel, postLive, panelSettings } = require('./panel');
 const { createDiagLog, outputLogOf } = require('../core/diaglog');
 const { createConnectivity, probeOf } = require('../core/onelake/connectivity');
@@ -529,7 +530,14 @@ async function activateInner(context) {
   // tab comes forward as it is, and this answers 'revealed'.
   const openingKeys = new Set();   // being opened: a second click meanwhile makes no second tab
   async function openInPanel(msg, tabName = msg.table || msg.modelName || msg.name || (msg.path && msg.path.split('/').pop()), key = tabKey(msg), { signIn = true } = {}) {
-    if (key && (revealTab(key) || openingKeys.has(key))) return 'revealed';
+    if (key && openingKeys.has(key)) return 'revealed';
+    const there = revealTab(key);
+    if (there) {
+      // Its page says whether there is anything to do: nothing, while it shows this and no Refresh came since. A .sql
+      // file's text is in its box, written in or not.
+      if (msg.type !== 'query') postToPanel({ ...msg, again: true });
+      return there === 'away' && msg.type !== 'query' ? true : 'revealed';
+    }
     if (key) openingKeys.add(key);
     try {
       if (!await showWithProgress({ createIfNone: true, newTab: true, key, signIn })) return false;
@@ -639,7 +647,7 @@ async function activateInner(context) {
     if (!n || n.kind !== 'semanticModel') return;
     // Open already (`key`: the app's file it was opened from): its tab, with nothing read again.
     key = key || modelTabKey(n);
-    if (revealTab(key)) return;
+    if (revealTab(key) === true) return;
     const refused = unsupportedModels.get(modelKey(n));
     if (refused) {
       vscode.window.showInformationMessage(unsupportedNote(n, refused));
@@ -751,19 +759,42 @@ async function activateInner(context) {
   // Save: a tab's text back over the file it opened. On this machine, as it is; in a lakehouse's Files/, beside
   // it and renamed into place (onelakewrite.js, as Upload writes), and its folder listed again, so the tree and
   // the next open read this version, not the bytes kept of the last.
-  saveFileText = async ({ disk, workspace, path, text }) => {
+  // `was`: its text as it was opened. A file changed since is asked about (savefile.js). Answers { saved }, or
+  // { reload }, what is there now, when that is taken instead.
+  saveFileText = async ({ disk, workspace, path, text, was = null }) => {
+    const name = basename(disk || path);
+    const ask = ({ gone }) => vscode.window.showWarningMessage(
+      gone ? `${name} is not there any more.` : `${name} was changed since you opened it.`,
+      { modal: true, detail: gone ? 'Overwrite writes it again, with what you have here.'
+        : 'Overwrite replaces that change with what you have here. Reload drops what you have here, and shows the file as it is now.' },
+      ...(gone ? ['Overwrite'] : ['Overwrite', 'Reload']));
     if (disk) {
-      if (!openedFiles.has(pathKey(disk))) throw new Error(`${basename(disk)} was not opened here, so it is not written here`);
+      if (!openedFiles.has(pathKey(disk))) throw new Error(`${name} was not opened here, so it is not written here`);
+      const there = await fsp.readFile(disk, 'utf8').catch(e => { if (e.code === 'ENOENT') return null; throw e; });
+      const what = await onSave({ there, was, text, ask });
+      if (what === 'reload') return { reload: there };
+      if (what === 'cancel') return { saved: false };
       await fsp.writeFile(disk, text, 'utf8');
-      return;
+      return { saved: true };
     }
     if (connectivity.offline()) throw new Error('Saving to OneLake needs a connection.');
-    const over = await core.writer.stat(workspace, path);
-    await core.writer.writeFile(workspace, path, Buffer.from(text, 'utf8'), { over });
     // Files/, or a semantic view's .yaml in Context/: its folder in its own area.
     const [item, area, ...rest] = path.split('/');
-    await onelake.files({ workspace, item, ...(area === 'Files' ? {} : { area }) }, rest.slice(0, -1).join('/'), { fresh: true })
-      .catch(e => { if (out) out.appendLine(`${workspace}/${path} was saved, and its folder could not be listed again — ${(e && e.message) || e}`); });
+    const listAgain = () => onelake.files({ workspace, item, ...(area === 'Files' ? {} : { area }) }, rest.slice(0, -1).join('/'), { fresh: true });
+    // What is there is looked at before it is read, so a change after either fails the write (`over`), not the other's work.
+    const over = await core.writer.stat(workspace, path);
+    let there = null;
+    if (over && was != null) {
+      // By the version its folder lists now: what is kept of the file is of the one before.
+      await listAgain();
+      there = new TextDecoder().decode(await onelake.readBytes(workspace, path));
+    }
+    const what = await onSave({ there, was, text, ask });
+    if (what === 'reload') return { reload: there };
+    if (what === 'cancel') return { saved: false };
+    await core.writer.writeFile(workspace, path, Buffer.from(text, 'utf8'), { over });
+    await listAgain().catch(e => { if (out) out.appendLine(`${workspace}/${path} was saved, and its folder could not be listed again: ${(e && e.message) || e}`); });
+    return { saved: true };
   };
 
   // A file from disk: VS Code's Explorer or an editor's title bar, a model file's editor, or a double-click. An Ossie .yaml or a .bim opens as a model, its tables OneLake's by the names in it; a .sql file
@@ -777,7 +808,7 @@ async function activateInner(context) {
     if (!fsPath) return false;
     const name = basename(fsPath);
     // Open already: its tab, before the file is read again.
-    if (revealTab(pathKey(fsPath))) return true;
+    if (revealTab(pathKey(fsPath)) === true || (/\.sql$/i.test(fsPath) && revealTab(pathKey(fsPath)))) return true;
     try {
       if (/\.sql$/i.test(fsPath)) {
         const sql = await fsp.readFile(fsPath, 'utf8');
@@ -1027,7 +1058,7 @@ async function activateInner(context) {
       // A model, app or notebook list is the Fabric API's; it says nothing about any table's metadata.
       if (!n || !['models', 'apps', 'notebooks'].includes(n.kind)) onelake.refreshTables({ workspace: n && n.workspace, item: n && n.item });
       tree.refresh(n);
-      postLive({ type: 'reset' });
+      postLive({ type: 'refreshed' });
       if (n && (n.kind === 'models' || n.kind === 'workspace')) refreshModelCopies(n.workspace);
       // Its notebooks' copies are read from Fabric again when next opened, not now.
       if (n && (n.kind === 'notebooks' || n.kind === 'workspace')) {

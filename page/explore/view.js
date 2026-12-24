@@ -309,12 +309,15 @@ export function mountExplore(root, ctx) {
     savingFile = true;
     saveBtn.disabled = true;
     saveBtn.textContent = 'Saving…';
+    // The view is made again from what is saved: nothing typed meanwhile would be in it.
+    textBox.readOnly = true;
     try {
       await ctx.saveFileText(crlf ? textBox.value.replace(/\n/g, '\r\n') : textBox.value);
     } catch (e) {
       setStatus(`Not saved: ${e.message}`, 'error');
     } finally {
       savingFile = false;
+      textBox.readOnly = false;
       saveBtn.textContent = 'Save';
       saveBtn.disabled = !changed();
     }
@@ -330,21 +333,22 @@ export function mountExplore(root, ctx) {
     await ctx.prepare?.();
     return compileModelSql(ctx.compiler, text, ctx.name);
   };
-  // Results, kept for the life of this view by the SQL that produced them: the model is read
-  // only, so the same SQL is the same rows — the pivot toggling Totals or swapping back, Show
-  // SQL's unedited box, are answered here. Only answers are kept, never a failure or a Stop;
-  // a CSV and a profile run fresh.
-  const results = new Map();   // sql -> result, oldest first
+  // Results, kept for the life of this view by the SQL that produced them and the snapshots its tables were at: the
+  // pivot toggling Totals or swapping back, Show SQL's unedited box, are answered here, and a table written to since is
+  // read again. Only answers are kept, never a failure or a Stop; a CSV and a profile run fresh.
+  const results = new Map();   // snapshots + sql -> result, oldest first
   async function run(sql, { fresh = false } = {}) {
-    if (!fresh && results.has(sql)) {
-      const hit = results.get(sql);
-      results.delete(sql);
-      results.set(sql, hit);
+    const at = fresh || !ctx.dataAt ? '' : await Promise.resolve(ctx.dataAt()).then(JSON.stringify, () => String(Date.now()));
+    const key = `${at}\0${sql}`;
+    if (!fresh && results.has(key)) {
+      const hit = results.get(key);
+      results.delete(key);
+      results.set(key, hit);
       return hit;
     }
     const res = await ctx.run(sql);
     if (!fresh) {
-      results.set(sql, res);
+      results.set(key, res);
       if (results.size > 40) results.delete(results.keys().next().value);
     }
     return res;
@@ -471,6 +475,8 @@ export function mountExplore(root, ctx) {
   show(page);
 
   return {
+    // Whether its text was written in and not saved.
+    dirty: () => editable && coloured && !savingFile && changed(),
     destroy() {
       destroyed = true;
       keepOffline?.destroy();

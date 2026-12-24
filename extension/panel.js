@@ -52,8 +52,8 @@ async function buildHtml(webview, siteUri, cfg) {
 
 // The tabs of this window, each with its own views and its own Stop. Opening OneLake Studio again
 // reveals the active one; what the tree opens asks for another (openPanel's newTab). A tab opened
-// on a model, a model file or an app is that one's (its `key`) for as long as it shows it: opened
-// again, its tab comes forward (revealTab) and no other is made.
+// on a table, a file, a model or an app is that one's (its `key`): opened again, its tab comes forward (revealTab) and
+// no other is made.
 const tabs = new Set();
 let active = null;
 
@@ -216,9 +216,9 @@ async function openPanelUncontended(context, { onOpened, onBoot, onBootFailed, e
       // shape: a spinner that never moves and a message that never comes.
       tab.pending = null;
       if (onBootFailed) onBootFailed(String(msg.message || 'the engine failed to start'));
-    } else if (msg.type === 'model-closed') {
-      // The tab shows something else now (a query run from its box): it is no longer its model's.
-      tab.key = null;
+    } else if (msg.type === 'showing') {
+      // Whether the tab shows what it was opened on, or a query run from its box has taken its place.
+      tab.away = !msg.on;
     } else if (msg.type === 'show-log') {
       // The read indicator in the panel's status bar is clickable, and this is what it
       // does: the breakdown it summarises lives in the output channel.
@@ -277,13 +277,14 @@ function revealPanel() {
 // Whether there is a panel to put a name in (including one currently being opened).
 const panelOpen = () => tabs.size > 0 || !!opening;
 
-// The tab opened on `key`, brought forward where it is, and the tab a click lands in. False: none.
+// The tab opened on `key`, brought forward where it is, and the tab a click lands in. False: none. 'away': it shows
+// something else now, so what was clicked is still to be handed to it.
 function revealTab(key) {
   const tab = key ? [...tabs].find(t => t.key === key) : null;
   if (!tab) return false;
   active = tab;
   tab.panel.reveal(tab.panel.viewColumn);
-  return true;
+  return tab.away ? 'away' : true;
 }
 
 module.exports = { openPanel, setPanelTitle, nameActiveTab, closePanel, revealPanel, revealTab, panelOpen, onTabsChanged, postToPanel, postLive, panelSettings };

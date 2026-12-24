@@ -720,7 +720,6 @@ export function createExplorer(root, ctx) {
   let popTimer = null, destroyed = false;
   // A column's values, as a filter lists them to tick: the same query whatever else is on
   // the shelves, and the model is read only — asked once per field for the explorer's life.
-  const valueLists = new Map();   // field id -> values
   // A query object as the SELECT over the model that runs: a column is the model's own.
   const columnOf = id => { const f = fields?.byId.get(id); return f && f.kind === 'column' ? { table: f.table, name: f.name, type: f.type } : null; };
   const sqlOf = q => modelSql(q, columnOf, ctx.name || 'model');
@@ -1126,9 +1125,7 @@ export function createExplorer(root, ctx) {
       const stale = () => pop !== mine || (draft.op !== 'in' && draft.op !== 'notIn');
       try {
         if (!values) {
-          values = valueLists.get(fd.id) ??
-            (await ctx.run(sqlOf({ select: { v: fd.id }, orderBy: ['v'], top: 1000 }), [])).map(r => r.v);
-          valueLists.set(fd.id, values);
+          values = (await ctx.run(sqlOf({ select: { v: fd.id }, orderBy: ['v'], top: 1000 }), [])).map(r => r.v);
         }
       } catch (e) { if (!stale()) detail.replaceChildren(el('div', { class: 'ex-error' }, e.message)); return; }
       if (stale()) return;

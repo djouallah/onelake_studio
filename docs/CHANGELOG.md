@@ -26,6 +26,14 @@
   holds the next one up.
 - Signing in with another account while a tab opens no longer leaves the first account's engine serving it.
 - A file read just before the engine emptied its log is now kept for offline.
+- **Export and Profile** work from the result you picked in a run of several statements, not from the last one.
+- **Refresh** in the tree no longer clears every tab, stops its query or drops text you have not saved.
+- **A click on a table, file or model** brings back what you clicked when a query has taken its place in that tab.
+- **Save asks first** when the file changed since you opened it: Overwrite, Reload or Cancel.
+- A model's text you have not saved is no longer lost to a name put in from Go To, or to typing while it saves.
+- After **Stop**, a query variable that went with the session is asked for again.
+- Opening Logs or a saved query no longer replaces your draft. A deleted query's text can be saved again.
+- A pivot reads a table again once it holds a newer snapshot.
 - A long download goes on when the sign-in token expires part way.
 
 ### Changed

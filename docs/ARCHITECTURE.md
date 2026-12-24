@@ -234,7 +234,7 @@ every window is a client of it over DuckDB's Quack protocol ([`core/engine/engin
   Microsoft Account**, a restart and **Clear Cached OneLake Data** stop it for every window, and their tabs close.
 - **What is shared:** one memory budget, the blocks read, in memory, and the lake.
 - **Tabs:** each runs its own statements, and its Stop reaches only those, including one still opening its tables:
-  that one answers at once and never runs. Whatever the tree opens gets a new tab, unless a tab shows it already: then that tab comes forward, as it is. **New Query** always gets a new tab. A tab's `Files/` views carry a tag, so two tabs' views never share a name.
+  that one answers at once and never runs. Whatever the tree opens gets a new tab, unless one was opened on it already: then that tab comes forward, as it is, or showing it again when a query run there took its place or a Refresh came since. **New Query** always gets a new tab. A tab's `Files/` views carry a tag, so two tabs' views never share a name.
 - **The session token:** a new random one per server, kept in VS Code's secret storage, and reaching the
   server over its stdin. Without it the port on `127.0.0.1` runs nothing. In the client's DuckDB it is a
   named secret, since an `ATTACH`'s `TOKEN` option shows in `duckdb_databases()`.
