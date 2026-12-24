@@ -176,7 +176,7 @@ function createCore({
   const hostCacheOf = key => join(engines.cacheRoot(), key || 'signed-out', 'host');
   const storeFor = key => {
     const backend = engines.catalogFileFor(key);
-    return createStore({ dir: hostCacheOf(key), backend, ttlMs: catalogTtlMs });
+    return createStore({ dir: hostCacheOf(key), backend, ttlMs: catalogTtlMs, log });
   };
   // Nothing here waits for the account provider, whose answer can take seconds. The tree opens on the
   // last account's rows, with no session asked for, and sessionChanged at the end of this function

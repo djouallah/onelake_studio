@@ -1351,14 +1351,19 @@ const duckNamesOf = rows => {
 
 /**
  * A write with a USE's schema `ns`: its target, when it is a bare name, as the schema's table (or, for CREATE
- * SCHEMA, the lakehouse's schema), and the query of an INSERT, a CREATE TABLE … AS or a COPY (…) TO through
- * withNamespace. Anything else as written.
+ * SCHEMA, the lakehouse's schema), and every table it reads through withNamespace: the query of an INSERT, a CREATE
+ * TABLE … AS or a COPY (…) TO, what an UPDATE, a DELETE or a MERGE reads from, the subqueries in those, and the CTEs
+ * in front of any of them. Anything else as written.
  */
 async function writeWithNamespace(sql, ns, serialize, duck, listed) {
   const text = String(sql);
   const tk = tokens(text).filter(t => t.t !== ';');
-  const w = k => (tk[k] && tk[k].t === 'word' ? tk[k].w : '');
-  if (w(0) === 'with') return text;   // a write with CTEs: as written
+  const word = j => (tk[j] && tk[j].t === 'word' ? tk[j].w : '');
+  // The write after a WITH's CTEs, found as writeOf finds it.
+  const from = word(0) !== 'with' ? 0
+    : tk.findIndex((t, j) => j > 0 && t.depth === 0 && t.t === 'word' && STARTS.has(t.w) && t.w !== 'with' && word(j + 1) !== 'as');
+  if (from < 0) return text;
+  const w = k => word(from + k);
   const verb = w(0);
   const nameAt = at => {
     const parts = [];
@@ -1379,32 +1384,55 @@ async function writeWithNamespace(sql, ns, serialize, duck, listed) {
   else if (verb === 'create' && w(1) === 'table') at = skip(2, ['if', 'not', 'exists']);
   else if (verb === 'create' && w(1) === 'schema') { at = skip(2, ['if', 'not', 'exists']); schema = true; }
   else if (verb === 'drop' && w(1) === 'schema') { at = skip(2, ['if', 'exists']); schema = true; }
-  let out = text, target = null;
-  const n = at >= 0 ? nameAt(at) : null;
+  let target = null;
+  const n = at >= 0 ? nameAt(from + at) : null;
   if (n && (schema ? n.parts.length === 1 : n.parts.length <= 2) && !isOwnCatalog(n.parts[0]) && !duck.databases.has(n.parts[0].toLowerCase())) {
     const lh = [ns.workspace, itemPart(ns.item, ns.kind)];
     const whole = schema ? [...lh, n.parts[0]] : n.parts.length === 1 ? [...lh, ns.schema, n.parts[0]] : [...lh, ...n.parts];
     target = { start: n.start, end: n.end, text: whole.map(sqlPart).join('.') };
   }
-  // The query in it: after INSERT INTO t's columns, after CREATE TABLE t AS, or COPY's (…).
-  let q = null;
+
+  // DuckDB's parser says where a query's tables are, and answers for a query only: so each part of the write that reads
+  // is asked about as one, behind `before`, with the CTEs in front whose names are no tables.
+  const names = [];
+  const ctes = from ? text.slice(0, tk[from].start) : '';
+  const read = async (before, start, end) => {
+    for (const x of await bareNames(before + text.slice(start, end), serialize)) {
+      if (x.start >= before.length) names.push({ ...x, start: x.start - before.length + start, end: x.end - before.length + start });
+    }
+  };
+  if (ctes) names.push(...(await bareNames(`${ctes} SELECT 1`, serialize)).filter(x => x.end <= ctes.length));
+  const closeOf = j => { const k = tk.findIndex((t, x) => x > j && t.t === ')' && t.depth === tk[j].depth); return k < 0 ? tk.length - 1 : k; };
   if (verb === 'insert' && n) {
     const j = tk.findIndex((t, x) => x >= n.next && t.depth === 0 && t.t === 'word' && READS.has(t.w));
-    if (j >= 0) q = { start: tk[j].start, end: text.length };
+    if (j >= 0) await read(ctes, tk[j].start, text.length);
   } else if (verb === 'create' && !schema && n) {
     const j = tk.findIndex((t, x) => x >= n.next && t.depth === 0 && t.t === 'word' && t.w === 'as');
-    if (j >= 0 && tk[j + 1]) q = { start: tk[j + 1].start, end: text.length };
-  } else if (verb === 'copy' && tk[1] && tk[1].t === '(') {
-    const close = tk.findIndex((t, x) => x > 1 && t.t === ')' && t.depth === tk[1].depth);
-    if (close > 2) q = { start: tk[2].start, end: tk[close].start };
+    if (j >= 0 && tk[j + 1]) await read(ctes, tk[j + 1].start, text.length);
+  } else if (verb === 'copy' && tk[from + 1] && tk[from + 1].t === '(') {
+    const close = closeOf(from + 1);
+    if (close > from + 2) await read(ctes, tk[from + 2].start, tk[close].start);
+  } else if (['update', 'delete', 'merge'].includes(verb) && n) {
+    const ends = verb === 'merge' ? ['on', 'using', 'when'] : ['where', 'returning'];
+    for (let j = n.next, done = false; j < tk.length; j++) {
+      const top = tk[j].depth === 0 ? word(j) : '';
+      // UPDATE … FROM, DELETE … USING, MERGE … USING: tables, up to the clause after them. (IS DISTINCT FROM is none.)
+      if (!done && top === (verb === 'update' ? 'from' : 'using') && word(j - 1) !== 'distinct' && tk[j + 1]) {
+        done = true;
+        const stop = tk.findIndex((t, x) => x > j + 1 && t.depth === 0 && t.t === 'word' && ends.includes(t.w));
+        await read(`${ctes}SELECT * FROM `, tk[j + 1].start, stop < 0 ? text.length : tk[stop].start);
+        j = stop < 0 ? tk.length : stop - 1;
+      } else if (tk[j].t === '(' && ['select', 'with', 'from'].includes(word(j + 1))) {
+        const close = closeOf(j);
+        await read(ctes, tk[j + 1].start, tk[close].start);
+        j = close;
+      }
+    }
   }
-  if (q) {
-    const inner = text.slice(q.start, q.end);
-    const names = await bareNames(inner, serialize);
-    out = out.slice(0, q.start) + withNamespace(inner, names, ns, duck, listed) + out.slice(q.end);
-  }
-  if (target) out = out.slice(0, target.start) + target.text + out.slice(target.end);
-  return out;
+  const spelled = (part, offset, list) => withNamespace(part, list.map(x => ({ ...x, start: x.start - offset, end: x.end - offset })), ns, duck, listed);
+  if (!target) return names.length ? spelled(text, 0, names) : text;
+  return spelled(text.slice(0, target.start), 0, names.filter(x => x.end <= target.start)) + target.text
+    + spelled(text.slice(target.end), target.end, names.filter(x => x.start >= target.end));
 }
 
 module.exports = { sqlStr, quoteIdent, storedFault, assertOneLakeUrl, ONELAKE_SCOPES, scopeOfUrl, oneLakeScopes, assertReads, checkedRead, readsOnly,

@@ -838,6 +838,28 @@ test("a kept log's folder is spelled the way the lockdown keeps it", () => {
   assert.equal(duckdbPath("/home/x/cache"), "/home/x/cache");
 });
 
+test("under a USE, every table a write reads is the schema's: its FROM or USING, its subqueries and its CTEs", async t => {
+  const { writeWithNamespace } = require("../../core/sql.js");
+  const { DuckDBInstance } = require("@duckdb/node-api");
+  const duck = await DuckDBInstance.create(":memory:");
+  const c = await duck.connect();
+  t.after(() => { c.closeSync(); duck.closeSync(); });
+  const serialize = async sql => JSON.parse((await c.runAndReadAll(`SELECT json_serialize_sql('${sql.replace(/'/g, "''")}')::VARCHAR AS j`)).getRowObjectsJson()[0].j);
+  const ns = { workspace: "w", item: "lh", kind: "lakehouse", schema: "dbo" };
+  const none = { databases: new Set(), schemas: new Set(), objects: new Set() };
+  for (const [sql, want] of [
+    ["UPDATE t SET a = s.a FROM s WHERE t.id = s.id", "UPDATE w.lh.dbo.t SET a = s.a FROM w.lh.dbo.s WHERE t.id = s.id"],
+    ["UPDATE t SET a = (SELECT max(a) FROM u) WHERE b IS DISTINCT FROM 1", "UPDATE w.lh.dbo.t SET a = (SELECT max(a) FROM w.lh.dbo.u) WHERE b IS DISTINCT FROM 1"],
+    ["DELETE FROM t USING s, mart.u WHERE t.id = s.id", "DELETE FROM w.lh.dbo.t USING w.lh.dbo.s, w.lh.mart.u WHERE t.id = s.id"],
+    ["DELETE FROM t WHERE id IN (SELECT id FROM gone)", "DELETE FROM w.lh.dbo.t WHERE id IN (SELECT id FROM w.lh.dbo.gone)"],
+    ["MERGE INTO t USING staged AS s ON t.id = s.id WHEN MATCHED THEN DELETE", "MERGE INTO w.lh.dbo.t USING w.lh.dbo.staged AS s ON t.id = s.id WHEN MATCHED THEN DELETE"],
+    ["MERGE INTO t USING (SELECT * FROM staged) s ON t.id = s.id WHEN MATCHED THEN DELETE", "MERGE INTO w.lh.dbo.t USING (SELECT * FROM w.lh.dbo.staged) s ON t.id = s.id WHEN MATCHED THEN DELETE"],
+    ["WITH x AS (SELECT * FROM src) INSERT INTO t SELECT * FROM x JOIN u USING (id)", "WITH x AS (SELECT * FROM w.lh.dbo.src) INSERT INTO w.lh.dbo.t SELECT * FROM x JOIN w.lh.dbo.u USING (id)"],
+    ["COPY (SELECT * FROM t) TO 'w.lh/Files/t.csv'", "COPY (SELECT * FROM w.lh.dbo.t) TO 'w.lh/Files/t.csv'"],
+    ["UPDATE w.lh.dbo.t SET a = 1", "UPDATE w.lh.dbo.t SET a = 1"],
+  ]) assert.equal(await writeWithNamespace(sql, ns, serialize, none), want, sql);
+});
+
 test("with no cache folder, a Delta table is refused, never read past the lake, and an empty one still answers", async t => {
   const extDir = await mkdtemp(join(tmpdir(), "onelake-delta-offline-"));
   const engine = createEngineHost({
@@ -1068,6 +1090,7 @@ test("a table the lake holds is read as it is, with nothing asked of OneLake, af
   }
   for (let i = 0; i < 2; i++) {
     engine = open();
+    await engine.call("query", ["SELECT 1"]);
     for (let again = 0; again < 2; again++) await assert.rejects(engine.lakeTable({ deltaTable: bad, metadataLocation: "loc/1" }), /reads 9 rows/);
     assert.equal((await engine.lakeTable({ deltaTable: bad, metadataLocation: "loc/1", check: true })).name, null, "and it isn't said to be held");
     if (i === 0) await engine.close();

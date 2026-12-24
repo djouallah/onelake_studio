@@ -44,18 +44,21 @@ function parseSettings(text) {
 }
 
 // No file is no settings, and nothing to say. A file that is there and can't be read is said (`warn`): its
-// settings, the tenant among them, would otherwise be gone with no word of why.
+// settings, the tenant among them, would otherwise be gone with no word of why. What it answers then is marked
+// `unreadable`, for what is on unless it is turned off: nobody knows whether it was.
+const UNREADABLE = () => Object.defineProperty({}, 'unreadable', { value: true });
 function readSettings(file, { warn = () => {} } = {}) {
   let text;
   try { text = readFileSync(file, 'utf8'); }
   catch (e) {
-    if (e.code !== 'ENOENT') warn(`${file} could not be read, so none of its settings hold: ${e.message}`);
-    return {};
+    if (e.code === 'ENOENT') return {};
+    warn(`${file} could not be read, so none of its settings hold, and SQL writes nothing: ${e.message}`);
+    return UNREADABLE();
   }
   try { return settingsOf(text); }
   catch (e) {
-    warn(`${file} could not be read as settings, so none of its settings hold: ${e.message}`);
-    return {};
+    warn(`${file} could not be read as settings, so none of its settings hold, and SQL writes nothing: ${e.message}`);
+    return UNREADABLE();
   }
 }
 

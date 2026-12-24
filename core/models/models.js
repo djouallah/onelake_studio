@@ -388,13 +388,14 @@ function createModels({ onelake, fabric, semviews, modules, modelsFolder, accoun
   };
   const readSync = path => { try { return JSON.parse(readFileSync(syncPath(path), 'utf8')); } catch (_) { return null; } };
   const writeSync = (path, local, fabricHash) => writeWhole(syncPath(path), JSON.stringify({ local: hashOf(local), fabric: fabricHash }));
-  // Whether the copy has changes Fabric does not: true, false, or null with no copy.
+  // Whether the copy has changes Fabric does not: true, false, or null with no copy. With no record of when the two last
+  // agreed it may have, so it counts as changed, and nothing is written over it unasked.
   function notebookEdited(n) {
     const path = notebookPath(n);
     let text;
     try { text = readFileSync(path, 'utf8'); } catch (_) { return null; }
     const sync = readSync(path);
-    return !!sync && hashOf(text) !== sync.local;
+    return !sync || hashOf(text) !== sync.local;
   }
   // Fabric's .ipynb as the copy, over whatever the copy held.
   async function writeCopy(path, nb) {

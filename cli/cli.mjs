@@ -133,13 +133,24 @@ function withinTimeout(promise, ms) {
   return Promise.race([promise, late]).finally(() => clearTimeout(timer));
 }
 
+const said = [];
+// What standalone said beside its answer, in the answer.
+function withNotes(out) {
+  if (!said.length || !out) return out;
+  try {
+    const o = JSON.parse(out);
+    return JSON.stringify({ ...o, notes: [...(o.notes || []), ...said] });
+  } catch (_) { return out; }
+}
+
 // The answer with VS Code closed: Windows for now, as its token cache is DPAPI's, and a Node with
 // node:sqlite, as what is remembered is in SQLite. null without either, or from a checkout not bundled.
 function standalone() {
   const file = fileURLToPath(new URL("../dist/standalone.js", import.meta.url));
   const [major, minor] = process.versions.node.split(".").map(Number);
   if (process.platform !== "win32" || major < 22 || (major === 22 && minor < 5) || !existsSync(file)) return null;
-  return require(file).createStandalone({ say: m => process.stderr.write(`${m}\n`) });
+  // With --json, stderr stays empty: what it says goes in the answer's notes.
+  return require(file).createStandalone({ say: m => { if (opts.json) said.push(String(m)); else process.stderr.write(`${m}\n`); } });
 }
 
 // Everything it opened holds the process, and what's written to a pipe has to get there first.
@@ -159,7 +170,7 @@ async function local(name) {
   const answered = fields => { if (opts.json) console.log(JSON.stringify({ ok: true, command: name, ...fields })); };
   try {
     if (name === "signin") {
-      process.stderr.write("Signing in: finish it in the browser…\n");
+      if (!opts.json) process.stderr.write("Signing in: finish it in the browser…\n");
       const account = await alone.signin();
       answered({ account });
       if (!opts.json) console.log(`signed in as ${account}`);
@@ -208,7 +219,11 @@ async function ask() {
         if (x.code === "TIMEOUT" && mightWrite(request)) x.message += `. ${MAY_BE_MADE}`;
         throw x;
       });
-      if (r.code === EXIT.UNAVAILABLE) process.stderr.write(`Sign in with: node "${fileURLToPath(import.meta.url)}" signin\n`);
+      if (r.code === EXIT.UNAVAILABLE) {
+        const how = `Sign in with: node "${fileURLToPath(import.meta.url)}" signin`;
+        if (opts.json) said.push(how); else process.stderr.write(`${how}\n`);
+      }
+      if (opts.json) r = { ...r, out: withNotes(r.out), err: withNotes(r.err) };
     }
     if (r.out) process.stdout.write(r.out + "\n");
     if (r.err) process.stderr.write(r.err + "\n");

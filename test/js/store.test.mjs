@@ -150,6 +150,17 @@ test("with nothing cached, a failure is the caller's to see", async t => {
   assert.equal((await store.get("k", async () => "later")).value, "later", "and is not remembered");
 });
 
+test("an answer that can't be kept is said once a kind, and still served", async () => {
+  const said = [];
+  const backend = { read: async () => null, write: async () => { throw new Error("no table for it"); } };
+  const store = createStore({ dir: null, backend, log: l => said.push(l) });
+  await store.put("things\0a", 1);
+  await store.put("things\0b", 2);
+  assert.equal(await store.peek("things\0a"), 1);
+  assert.equal(said.length, 1);
+  assert.match(said[0], /^things .*no table for it/);
+});
+
 test("fresh skips the cache — that is what Refresh means", async t => {
   const store = createStore({ dir: await tempDir(t) });
   await store.get("k", async () => "old");

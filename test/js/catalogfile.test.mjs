@@ -205,6 +205,9 @@ test("every kind of listing comes back as it went in, from real rows", async t =
     ],
     [`models\0${WS}`]: [{ id: "1", name: "m", description: "" }],
     [`apps\0${WS}`]: [{ id: "2", name: "a", description: "", url: "https://x", deployedAt: "", access: "public" }],
+    [`notebooks\0${WS}`]: [{ id: "n1", name: "load", description: "" }],
+    [`notebook-kind\0${WS}\0n1`]: "python",
+    [`notebook-kind\0${WS}\0n2`]: "",
   };
   for (const [k, v] of Object.entries(answers)) await backend.write(k, 7, v);
   for (const [k, v] of Object.entries(answers)) {

@@ -11,6 +11,7 @@
 // =============================================================================
 
 const { spawn } = require('node:child_process');
+const { join } = require('node:path');
 
 const CLIENT_ID = '04b07795-8ddb-461a-bbee-02f9e1bf7b46';
 const NO_ANSWER = /network|fetch failed|ENOTFOUND|EAI_AGAIN|ETIMEDOUT|ECONN|socket hang up/i;
@@ -21,7 +22,7 @@ const FAILED_PAGE = '<!doctype html><title>OneLake Studio</title><p>OneLake Stud
 
 // The system's browser, however it is set up. A URL is an argument here, never a shell's to read.
 async function openInBrowser(url) {
-  const [cmd, args] = process.platform === 'win32' ? ['rundll32', ['url.dll,FileProtocolHandler', url]]
+  const [cmd, args] = process.platform === 'win32' ? [join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'rundll32.exe'), ['url.dll,FileProtocolHandler', url]]
     : process.platform === 'darwin' ? ['open', [url]] : ['xdg-open', [url]];
   spawn(cmd, args, { detached: true, stdio: 'ignore' }).unref();
 }

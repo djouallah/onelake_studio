@@ -46,9 +46,11 @@ const sameAnswer = (a, b) => JSON.stringify(canonical(a)) === JSON.stringify(can
  * @param {number} [o.maxBytes]  disk budget; the oldest entries go first past it
  * @param {number} [o.blobMaxBytes]  the same, for the file bytes kept by getBlob/putBlob
  * @param {() => number} [o.now]
+ * @param {(line: string) => void} [o.log]
  */
 function createStore({ dir, backend = null, ttlMs = DEFAULT_TTL_MS, maxBytes = DEFAULT_MAX_BYTES,
-                       blobMaxBytes = DEFAULT_BLOB_MAX_BYTES, now = Date.now } = {}) {
+                       blobMaxBytes = DEFAULT_BLOB_MAX_BYTES, now = Date.now, log = () => {} } = {}) {
+  const unkept = new Set();     // the kinds of answer that could not be kept, each said once
   const events = new EventEmitter();
   // 'error' is special to EventEmitter — emitted with no listener it throws. Background
   // refresh failures are reported under their own name so nobody has to remember that.
@@ -103,8 +105,13 @@ function createStore({ dir, backend = null, ttlMs = DEFAULT_TTL_MS, maxBytes = D
   async function write(key, value) {
     const ent = remember(key, { value, at: now() });
     if (backend) {
-      // Memory still holds it, as when a file could not be written.
-      await backend.write(key, ent.at, value).catch(() => {});
+      // Memory still holds it, as when a file could not be written. Said, or it is only noticed offline, after a restart.
+      await backend.write(key, ent.at, value).catch(e => {
+        const kind = String(key).split('\0')[0];
+        if (unkept.has(kind)) return;
+        unkept.add(kind);
+        log(`${kind} read from OneLake could not be kept on this machine: ${(e && e.message) || e}`);
+      });
       return ent;
     }
     if (!await usable) return ent;

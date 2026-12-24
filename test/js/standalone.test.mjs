@@ -72,6 +72,8 @@ test("a settings file that is there and can't be read is said, once; a missing o
   assert.deepEqual(read(), {});
   assert.equal(said.length, 1);
   assert.ok(said[0].includes(file) && /none of its settings hold/.test(said[0]), said[0]);
+  assert.equal(read().unreadable, true, "so what is on unless turned off isn't taken for on");
+  said.length = 1;
   await writeFile(file, "[1]");
   assert.deepEqual(read(), {});
   assert.match(said[1], /not a \{ \} of settings/);

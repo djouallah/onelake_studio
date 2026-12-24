@@ -336,6 +336,21 @@ test("Publish over a change made in Fabric meanwhile writes nothing, until overw
   } finally { await done(); }
 });
 
+test("a copy with no record of when it last agreed with Fabric counts as changed: nothing is written over it", async () => {
+  const { readFile, rm, writeFile } = await import("node:fs/promises");
+  const { models, done } = await setup({ fabric: fabricNotebook(PY(["a"])) });
+  const n = { kind: "notebook", workspace: "sales", notebook: "load", notebookId: "n1" };
+  try {
+    const { path } = await models.fetchNotebook(n);
+    await writeFile(path, JSON.stringify(PY(["mine"])));
+    await rm(`${path}.sync.json`);
+    assert.equal(models.notebookEdited(n), true);
+    await models.keepNotebook(n, PY(["theirs"]));
+    assert.deepEqual(JSON.parse(await readFile(path, "utf8")).cells[0].source, ["mine"]);
+    assert.equal((await models.fetchNotebook(n)).edited, true);
+  } finally { await done(); }
+});
+
 test("a definition read to learn what a notebook runs on is kept as its copy, never over changes made here", async () => {
   const { readFile, writeFile } = await import("node:fs/promises");
   const fabric = fabricNotebook(PY(["a"]));

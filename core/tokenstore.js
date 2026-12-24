@@ -10,7 +10,7 @@
 
 const { spawn } = require('node:child_process');
 const fsp = require('node:fs/promises');
-const { dirname } = require('node:path');
+const { dirname, join } = require('node:path');
 
 const dpapi = verb => `
 $ErrorActionPreference = 'Stop'
@@ -20,11 +20,15 @@ $out = [Security.Cryptography.ProtectedData]::${verb}($in, $null, 'CurrentUser')
 [Console]::Out.Write([Convert]::ToBase64String($out))
 `;
 
+// By its whole path: a bare name is looked for in the current folder first, which can be anyone's repository, and what
+// goes to it is the token cache.
+const POWERSHELL = join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
+
 // The bytes through DPAPI, in base64 both ways: on stdin, so they are never on a command line.
 function throughDpapi(verb, base64, run = spawn) {
   const encoded = Buffer.from(dpapi(verb), 'utf16le').toString('base64');
   return new Promise((resolve, reject) => {
-    const child = run('powershell.exe', ['-NoProfile', '-NonInteractive', '-EncodedCommand', encoded],
+    const child = run(POWERSHELL, ['-NoProfile', '-NonInteractive', '-EncodedCommand', encoded],
       { windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'] });
     let out = '';
     child.stdout.setEncoding('utf8');

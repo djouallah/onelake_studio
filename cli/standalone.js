@@ -46,7 +46,12 @@ function createStandalone({ extensionDir = join(__dirname, '..'), env = process.
   const { home, settingsFile } = pathsOf(extensionDir, env);
   mkdirSync(home, { recursive: true });
   const config = readSettings(settingsFile, { warn: say });
-  const read = (key, fallback) => { const v = config[`onelakeStudio.${key}`]; return v === undefined ? fallback : v; };
+  // Settings that can't be read may have turned a write off, so none is allowed.
+  const read = (key, fallback) => {
+    if (config.unreadable && key.startsWith('allow')) return false;
+    const v = config[`onelakeStudio.${key}`];
+    return v === undefined ? fallback : v;
+  };
   const tenant = () => String(read('tenantId', '')).trim();
   const settings = createSettings(read);
   const windowLog = createDiagLog({ appendLine() {} });

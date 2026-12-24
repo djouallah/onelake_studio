@@ -34,6 +34,12 @@
 - After **Stop**, a query variable that went with the session is asked for again.
 - Opening Logs or a saved query no longer replaces your draft. A deleted query's text can be saved again.
 - A pivot reads a table again once it holds a newer snapshot.
+- **Notebooks** are listed offline after a restart, and what each runs on is asked of Fabric once, not at every start.
+- After `USE`, every table an `UPDATE`, a `DELETE`, a `MERGE` or a write with a `WITH` reads can be a bare name.
+- **Command line:** `--json` leaves stderr empty with VS Code closed too. A settings file that can't be read turns every
+  write off, `COPY` included.
+- **Windows:** PowerShell and the browser are started by their whole path, never from the current folder.
+- A notebook copy with no record of Fabric's version is never written over.
 - A long download goes on when the sign-in token expires part way.
 
 ### Changed

@@ -59,6 +59,12 @@ const SCHEMA = `
     workspace TEXT NOT NULL, pos INTEGER NOT NULL, id TEXT, name TEXT, description TEXT, url TEXT,
     deployed_at TEXT, access TEXT, extra TEXT,
     PRIMARY KEY (workspace, pos)) WITHOUT ROWID;
+  CREATE TABLE IF NOT EXISTS notebook (
+    workspace TEXT NOT NULL, pos INTEGER NOT NULL, id TEXT, name TEXT, description TEXT, extra TEXT,
+    PRIMARY KEY (workspace, pos)) WITHOUT ROWID;
+  CREATE TABLE IF NOT EXISTS notebook_kind (
+    workspace TEXT NOT NULL, id TEXT NOT NULL, ts INTEGER NOT NULL, kind TEXT NOT NULL,
+    PRIMARY KEY (workspace, id)) WITHOUT ROWID;
   CREATE TABLE IF NOT EXISTS delta_commit (
     workspace TEXT NOT NULL, item TEXT NOT NULL, schema_name TEXT NOT NULL, table_name TEXT NOT NULL,
     pos INTEGER NOT NULL, version REAL, last_modified REAL, extra TEXT,
@@ -101,14 +107,14 @@ const SCHEMA = `
   CREATE INDEX IF NOT EXISTS lake_table_meta_ts ON lake_table (meta_ts);
 `;
 // What Clear Cached empties.
-const TABLES = ['semantic_view', 'view_lakehouse', 'listing_read', 'workspace', 'item', 'lake_schema', 'lake_table', 'lake_column', 'snapshot', 'lake_object', 'semantic_model', 'app',
+const TABLES = ['semantic_view', 'view_lakehouse', 'listing_read', 'workspace', 'item', 'lake_schema', 'lake_table', 'lake_column', 'snapshot', 'lake_object', 'semantic_model', 'app', 'notebook', 'notebook_kind',
   'delta_commit', 'delta_state', 'delta_property', 'item_name', 'catalog_prefix', 'rows_read', 'first_rows', 'file_read', 'sync_failure', 'table_use', 'table_kept', 'model_offline'];
 
 // Each kind of store key (onelake.js keys): the column each part after its kind goes in, where a row
 // says which entry it is about.
 const KEY_PARTS = {
   workspaces: [], items: ['workspace'], tables: ['workspace', 'item'], schemas: ['workspace', 'item'], files: ['workspace', 'item', 'dir'],
-  models: ['workspace'], apps: ['workspace'], table: ['workspace', 'item', 'schema_name', 'table_name'],
+  models: ['workspace'], apps: ['workspace'], notebooks: ['workspace'], 'notebook-kind': ['workspace', 'item'], table: ['workspace', 'item', 'schema_name', 'table_name'],
   'delta-commits': ['workspace', 'item', 'schema_name', 'table_name'], 'delta-state': ['workspace', 'dir', 'table_name'],
   'item-named': ['workspace', 'item'], irc: ['item'], rows: ['dir'], peek: ['dir'], 'file-read': ['workspace', 'dir', 'table_name'],
 };
@@ -286,6 +292,26 @@ function createCatalogTables({ statement }) {
       rows: ([ws]) => all('SELECT id, name, description, url, deployed_at, access, extra FROM app WHERE workspace = ? ORDER BY pos', ws)
         .map(r => rowOf(r, APP)),
     }),
+    notebooks: listingOf('notebooks', {
+      fits: listOf,
+      put([ws], value) {
+        run('DELETE FROM notebook WHERE workspace = ?', ws);
+        value.forEach((n, pos) => run('INSERT INTO notebook VALUES (?, ?, ?, ?, ?, ?)',
+          ws, pos, text(n.id), text(n.name), text(n.description), restOf(n, Object.keys(MODEL))));
+      },
+      rows: ([ws]) => all('SELECT id, name, description, extra FROM notebook WHERE workspace = ? ORDER BY pos', ws)
+        .map(r => rowOf(r, MODEL)),
+    }),
+    // What a notebook runs on: seconds of Fabric's work to learn, and it never changes.
+    'notebook-kind': {
+      fits: v => typeof v === 'string',
+      has: ([ws, id]) => !!one('SELECT 1 AS found FROM notebook_kind WHERE workspace = ? AND id = ?', ws, id),
+      get([ws, id]) {
+        const r = one('SELECT ts, kind FROM notebook_kind WHERE workspace = ? AND id = ?', ws, id);
+        return r ? { at: r.ts, value: r.kind } : null;
+      },
+      put([ws, id], v, ts) { run('INSERT OR REPLACE INTO notebook_kind VALUES (?, ?, ?, ?)', ws, id, ts, v); },
+    },
     'delta-commits': listingOf('delta-commits', {
       fits: listOf,
       put([ws, item, schema, name], value) {
@@ -563,6 +589,8 @@ function createCatalogTables({ statement }) {
     changedSince(ts) {
       const found = [];
       for (const r of all('SELECT * FROM listing_read WHERE ts >= ?', ts)) {
+        // A kind a newer version lists, in a file both share, is not this one's to tell of.
+        if (!Object.hasOwn(KEY_PARTS, r.kind)) continue;
         found.push({ key: [r.kind, ...KEY_PARTS[r.kind].map(column => r[column])].join('\0'), at: r.ts });
       }
       for (const r of all('SELECT workspace, item, schema_name, name, meta_ts FROM lake_table WHERE meta_ts >= ?', ts)) {
