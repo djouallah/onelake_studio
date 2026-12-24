@@ -286,7 +286,7 @@ function createCore({
     // account's cache, and whoever the provider names later is a session change like any other.
     const asked = getSession({ createIfNone: false }).catch(() => null);
     const session = knownAccount()
-      ? await inTime(asked, SESSION_MOMENT_MS, late => { if (late && accountKey(late) !== storeAccount) rebindStore(); })
+      ? await inTime(asked, SESSION_MOMENT_MS, late => { if (late && accountKey(late) !== storeAccount) sessionChanged(); })
       : await asked;
     rememberAccount(session);
     // No session is not another account: the last one's cache is what there is to show.
@@ -401,7 +401,7 @@ function createCore({
           await engines.resetEngine();
           notify(
             'OneLake Studio signed out: the Microsoft account is no longer available. What this machine has cached is still here.');
-        } else if (engines.current() && storeAccount !== before) {
+        } else if (engines.current() && engines.currentAccount() !== storeAccount) {
           closeAllTabs();
           await engines.resetEngine();
           notify(

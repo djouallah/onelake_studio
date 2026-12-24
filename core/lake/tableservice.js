@@ -346,7 +346,8 @@ function idleWatch(ms, onIdle) {
 async function openedSince(c, sinceUs) {
   const r = await rows(c, `SELECT epoch_us(timestamp) AS us, regexp_extract(message, '"path":"((?:[^"\\\\]|\\\\.)*)"', 1) AS path
     FROM duckdb_logs WHERE type = 'FileSystem' AND message LIKE '%"op":"OPEN"%' AND epoch_us(timestamp) > ${Number(sinceUs)} ORDER BY timestamp`);
-  return { paths: [...new Set(r.map(x => x.path.replace(/\\\\/g, '\\')))], lastUs: r.length ? Number(r[r.length - 1].us) : sinceUs };
+  const [{ n }] = await rows(c, `SELECT count(*)::INTEGER AS n FROM duckdb_logs WHERE type = 'FileSystem'`);
+  return { logged: Number(n), paths: [...new Set(r.map(x => x.path.replace(/\\\\/g, '\\')))], lastUs: r.length ? Number(r[r.length - 1].us) : sinceUs };
 }
 
 module.exports = { createTableService, httpsDownload, openedSince, heldOn, httpsOf, localOf };

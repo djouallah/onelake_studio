@@ -366,6 +366,13 @@ test("a table the lake holds resolves from what the catalog keeps: nothing asked
   assert.deepEqual(asked, []);
 });
 
+test("a name that means two lakehouses is refused for a table the lake holds too", async () => {
+  const w = world();
+  w.items = ["old.Lakehouse", "old_lakehouse.Lakehouse"];
+  await w.sql.resolve(ref());
+  await assert.rejects(w.sql.resolve(ref("old_lakehouse"), { held: async () => ({ name: "t_lake", location: LOC, at: 1 }) }), /means two lakehouses/);
+});
+
 test("a Refresh over a lakehouse the lake holds a table of reads its metadata again, and says to sync it", async () => {
   const w = world();
   await w.sql.resolve(ref());

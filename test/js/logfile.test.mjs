@@ -141,3 +141,14 @@ test("Quack log structs parse error and stopped status with or without DuckDB 2.
   assert.deepEqual(statementOf(parseRequest(ok200)), { conn: "ABC", window: "w1", ms: 3, sql: "SELECT 1", status: "ok", error: null });
 });
 
+test("DuckDB's log is emptied for the files it lists too, with no statement in it to move", async () => {
+  const { createLogKeeper } = require("../../core/engine/enginelog.js");
+  let files = 10, emptied = 0;
+  const keeper = createLogKeeper({ engine: { readLog: async () => [], fileRowsLogged: () => files, emptyLog: async () => { emptied++; files = 0; } }, logs: { add() {} }, maxBytes: 1 });
+  await keeper.flush();
+  assert.equal(emptied, 0);
+  files = 1_000_000;
+  await keeper.flush();
+  await keeper.flush();
+  assert.equal(emptied, 1);
+});

@@ -147,10 +147,13 @@ function createOneLake({ catalog, store, prefetchEnabled = () => true, onHit = (
   }
   // Each item's Iceberg catalog prefix (catalog.js), kept with the rest of the account's
   // answers. No TTL: it is the item's GUIDs, and a stale one is noticed on use.
+  // Its answers, like every one below that waits before it is kept, go to the store it was asked with: another account can
+  // sign in meanwhile, and what one may read is not the other's.
   function usePrefixStore() {
+    const own = store;
     if (catalog.usePrefixStore) catalog.usePrefixStore({
-      get: w => store.peek(`irc\u0000${w}`),
-      set: (w, prefix) => store.put(`irc\u0000${w}`, prefix),
+      get: w => own.peek(`irc\u0000${w}`),
+      set: (w, prefix) => own.put(`irc\u0000${w}`, prefix),
     });
   }
   usePrefixStore();
@@ -215,14 +218,15 @@ function createOneLake({ catalog, store, prefetchEnabled = () => true, onHit = (
   const tables = (lh, o = {}) => {
     // A forced refresh of the listing must reach the catalog's own per-item memo too.
     if (o.fresh) catalog.reset(lh);
+    const own = store;
     // Its schemas are kept beside it, from the same request: a schema with no table yet is in no listing of tables.
     // When only they moved, the tables' answer is the same, so the tree is told here.
     return get(keys.tables(lh), async () => {
       let names = null;
       const list = await catalog.listTables(lh, { onSchemas: n => { names = n; } });
       if (names) {
-        const before = await store.known(keys.schemas(lh)).catch(() => null);
-        await store.put(keys.schemas(lh), names);
+        const before = await own.known(keys.schemas(lh)).catch(() => null);
+        await own.put(keys.schemas(lh), names);
         if (!before || JSON.stringify(before.value) !== JSON.stringify(names)) {
           for (const fn of [...schemaSubs]) { try { fn({ kind: 'tables', ...lh }); } catch (_) {} }
         }
@@ -267,11 +271,12 @@ function createOneLake({ catalog, store, prefetchEnabled = () => true, onHit = (
    * the host's listing, never from the page. Anything else is read live.
    */
   async function readBytes(ws, path, { range, maxBytes } = {}) {
+    const own = store;
     const version = await versionOf(ws, path);
     if (!version) return catalog.readBytes(ws, path, { range, maxBytes });
     const k = keys.bytes(ws, path, version);
     const t0 = Date.now();
-    let bytes = await store.getBlob(k);
+    let bytes = await own.getBlob(k);
     if (bytes) {
       try { onHit({ cache: 'hit', ms: Date.now() - t0, path: `${ws}/${path}`, bytes: bytes.length }); } catch (_) {}
     } else {
@@ -279,7 +284,7 @@ function createOneLake({ catalog, store, prefetchEnabled = () => true, onHit = (
       // worth pulling to answer 16 bytes.
       if (range) return catalog.readBytes(ws, path, { range, maxBytes });
       bytes = await catalog.readBytes(ws, path, { maxBytes });
-      await store.putBlob(k, bytes);
+      await own.putBlob(k, bytes);
     }
     const out = range ? sliceRange(bytes, range) : bytes;
     // A kept file can be larger than this caller reads: a Save keeps it whole, whatever its size.
@@ -363,6 +368,7 @@ function createOneLake({ catalog, store, prefetchEnabled = () => true, onHit = (
   // `run(sql)` is the engine's query, for the one log file that is parquet — a checkpoint.
   // ---------------------------------------------------------------------------
   async function deltaTarget(lh, t) {
+    const own = store;
     const meta = await table(lh, t);
     if (meta.format !== 'delta') throw new Error(`${t.table} is not written as Delta, so it has no Delta log to read`);
     const at = deltalog.tableDirOf(meta.metadataLocation);
@@ -370,8 +376,8 @@ function createOneLake({ catalog, store, prefetchEnabled = () => true, onHit = (
     // A log file never changes once written, so its text is kept for good.
     const readText = async path => {
       const k = keys.bytes(at.workspace, path, meta.tableUuid ? `immutable ${meta.tableUuid}` : 'immutable');
-      let bytes = await store.getBlob(k);
-      if (!bytes) { bytes = await catalog.readBytes(at.workspace, path); await store.putBlob(k, bytes); }
+      let bytes = await own.getBlob(k);
+      if (!bytes) { bytes = await catalog.readBytes(at.workspace, path); await own.putBlob(k, bytes); }
       return new TextDecoder().decode(bytes);
     };
     // The one log file that is rewritten in place: _last_checkpoint.
@@ -410,11 +416,12 @@ function createOneLake({ catalog, store, prefetchEnabled = () => true, onHit = (
    * after: it is kept per version, and a version never changes.
    */
   async function deltaState(lh, t, { run } = {}) {
+    const own = store;
     const { meta, at, readText, readFresh } = await deltaTarget(lh, t);
     const version = meta.stats && meta.stats.deltaVersion;
     if (version == null) throw new Error('the Iceberg metadata does not say which Delta version it was converted from');
     const k = keys.deltaState(at, version);
-    const kept = await store.peek(k);
+    const kept = await own.peek(k);
     const uuid = meta.tableUuid || null;
     if (kept && (kept.tableUuid || null) === uuid) {
       const { tableUuid: _, ...state } = kept;
@@ -423,7 +430,7 @@ function createOneLake({ catalog, store, prefetchEnabled = () => true, onHit = (
     const s = await deltalog.readDeltaState({ readText, readFresh, readCheckpoint: checkpointReader(at, readText, run) },
       at.dir, version);
     // Only what the log said. Nothing found is kept nowhere: a version's state never changes, this might.
-    if (s.source) await store.put(k, { ...s, ...(uuid ? { tableUuid: uuid } : {}) });
+    if (s.source) await own.put(k, { ...s, ...(uuid ? { tableUuid: uuid } : {}) });
     return { ...s, cached: false };
   }
 
@@ -489,6 +496,7 @@ function createOneLake({ catalog, store, prefetchEnabled = () => true, onHit = (
    * passed in, because the engine belongs to the window and this module does not.
    */
   async function peek(lh, t, run, limit = PEEK_ROWS) {
+    const own = store;
     const want = Math.max(1, Math.floor(Number(limit)) || PEEK_ROWS);
     const meta = await table(lh, t);
     if (meta.empty) {
@@ -497,7 +505,7 @@ function createOneLake({ catalog, store, prefetchEnabled = () => true, onHit = (
     }
     if (!meta.metadataLocation) throw new Error('the catalog gave this table no metadata location');
     const k = keys.peek(meta.metadataLocation);
-    const hit = await store.peek(k);
+    const hit = await own.peek(k);
     // Kept with the number it was read with (100 before it was kept): it serves any number up to that, or
     // every number when the table had fewer rows. Offline, what is kept is what there is.
     const had = hit && (hit.limit ?? 100);
@@ -507,7 +515,7 @@ function createOneLake({ catalog, store, prefetchEnabled = () => true, onHit = (
     }
     const res = await run(`SELECT * FROM ${names.sqlNameOf(lh, t)} LIMIT ${want}`);
     const out = { fields: res.fields, rows: res.rows, numRows: res.numRows, limit: want };
-    await store.put(k, out);
+    await own.put(k, out);
     return { ...out, cached: false };
   }
 
@@ -523,11 +531,12 @@ function createOneLake({ catalog, store, prefetchEnabled = () => true, onHit = (
   async function fileRead(url) {
     const m = /^abfss:\/\/([^@/]+)@[^/]+\/(.+)$/i.exec(String(url));
     if (!m) return;
+    const own = store;
     const version = await versionOf(m[1], m[2]);
     if (!version) return;
     const k = keys.fileRead(m[1], m[2], version);
-    if (await store.peek(k) !== undefined) return;
-    await store.put(k, true);
+    if (await own.peek(k) !== undefined) return;
+    await own.put(k, true);
     for (const fn of [...rowsReadSubs]) { try { fn(url); } catch (_) {} }
   }
 

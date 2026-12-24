@@ -20,6 +20,12 @@
   never sent. If VS Code goes away before it answers, the write isn't run again with VS Code closed, and the message
   says it may have been made.
 - **Stop** also stops the statements waiting behind the one that is running in that tab.
+- **macOS and Linux:** the engine starts again after its process was killed or crashed. It used to wait for a server that
+  was gone.
+- An engine that is still starting stops when you sign out. A window that closed while starting the engine no longer
+  holds the next one up.
+- Signing in with another account while a tab opens no longer leaves the first account's engine serving it.
+- A file read just before the engine emptied its log is now kept for offline.
 - A long download goes on when the sign-in token expires part way.
 
 ### Changed

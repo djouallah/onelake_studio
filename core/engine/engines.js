@@ -184,7 +184,8 @@ function createEngines({ extensionDir, storageDir, production, serverTag = '', s
   const stopServers = async () => {
     const { stopServer } = require('./engine-client');
     for (const account of catalogFiles.keys()) {
-      await stopServer(sharedEngineServer(account)).catch(() => {});
+      const stopped = await stopServer(sharedEngineServer(account)).catch(e => { log(`the engine could not be stopped: ${e.message}`); return true; });
+      if (!stopped) log('an engine was told to stop, and is still there');
     }
   };
   function sharedEngineRemote(options) {
@@ -376,6 +377,8 @@ function createEngines({ extensionDir, storageDir, production, serverTag = '', s
 
   return {
     current: () => engine,
+    // Whose engine that is: it can be the last account's for a moment after another signs in.
+    currentAccount: () => (engine ? engineAccount : null),
     resetting: () => resetting,
     ensureEngine, resetEngine, backgroundEngine, closeBackgroundEngine,
     touchIdle, releaseIfIdle, clearIdleTimer,

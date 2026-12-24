@@ -539,7 +539,7 @@ function createEngineHost({ extensionDir, onLog = () => {}, onCatalog = () => {}
       // SELECT over one table each re-read every footer otherwise. Entries are checked
       // against the file's last-modified time, so a Files/ parquet rewritten in place is
       // read again. Set before the lockdown, which freezes the configuration.
-      try { await conn.run('SET parquet_metadata_cache = true;'); }
+      try { await conn.run('SET GLOBAL parquet_metadata_cache = true;'); }
       catch (e) { onWarn(`could not enable DuckDB's parquet metadata cache — ${e.message}`); }
 
       // The bytes DuckDB reads from OneLake (data files, manifests) are kept in memory by
@@ -707,6 +707,8 @@ function createEngineHost({ extensionDir, onLog = () => {}, onCatalog = () => {}
   // the control pipe (lakeTable). Without a cache folder there is no lake, and no OneLake table is read (sourceOf).
   const LAKE_POLL_MS = 1000, LAKE_TIDY_MS = 60 * 1000, LAKE_GRACE_MS = 15 * 60 * 1000;
   let lakeService = null, lakeToken = null, lakeDirs = null;
+  // The look at what statements opened, for whoever is about to empty DuckDB's log, and how many rows it has of files.
+  let notePolled = async () => {}, fileRows = 0;
   // OneLake refused the table service's token: a newer one, asked of whoever signs in, for every download waiting on it.
   // The server signs in nowhere, so it asks its windows (onTokenWanted), and their answer is a storage token like any.
   const TOKEN_WAIT_MS = 60_000;
@@ -754,17 +756,18 @@ function createEngineHost({ extensionDir, onLog = () => {}, onCatalog = () => {}
     });
     // Off the boot: a window's statements never wait for these.
     let lastUs = 0;
-    const poll = async () => {
+    notePolled = async () => {
       if (closed) return;
       try {
         const got = await withConn(c => openedSince(c, lastUs), agentLive);
         lastUs = got.lastUs;
+        fileRows = got.logged;
         // In a window's own engine nothing else reads the log, so what was read goes.
         if (!serve && got.paths.length) await withConn(c => c.run('CALL truncate_duckdb_logs();'), agentLive);
         if (got.paths.length && !offlineReason()) await lakeService.noteOpened(got.paths);
       } catch (e) { if (!closed) onWarn(`the table service missed what was read — ${e.message}`); }
     };
-    every(poll, LAKE_POLL_MS);
+    every(() => notePolled(), LAKE_POLL_MS);
     every(async () => {
       if (closed) return;
       try {
@@ -1885,7 +1888,13 @@ function createEngineHost({ extensionDir, onLog = () => {}, onCatalog = () => {}
   // serve: DuckDB's log since `sinceUs` (enginelog.js moves it to the log file), and its emptying.
   const readLog = sinceUs => withConn(async c => (await c.runAndReadAll(
     `SELECT epoch_us(timestamp) AS us, message FROM duckdb_logs WHERE type = 'Quack' AND epoch_us(timestamp) > ${BigInt(sinceUs)} ORDER BY timestamp`)).getRowObjectsJson(), agentLive);
-  const emptyLog = () => withConn(c => c.run('CALL truncate_duckdb_logs();'), agentLive);
+  // Emptied of everything at once, so what statements opened is noted first: a file only the log names would not come here.
+  const emptyLog = async () => {
+    await notePolled();
+    await withConn(c => c.run('CALL truncate_duckdb_logs();'), agentLive);
+    fileRows = 0;
+  };
+  const fileRowsLogged = () => fileRows;
   // serve: Quack listening again, on the same port, with its listener gone or going.
   const relisten = () => admin(() => restartListener(conn, served, serve.token));
   // What the table service holds and has done: for the tests.
@@ -2140,7 +2149,7 @@ function createEngineHost({ extensionDir, onLog = () => {}, onCatalog = () => {}
   const isUp = () => !!instance;
 
   const api = { call, close, busy, isUp, copyToTemp, exportTo, agentQuery, keepTable, othersRunning, catalogChanged, warm, maxRows, forTab, boot, stats,
-                readLog, emptyLog, relisten, setStorageToken, allowStorage: allowStorageHere, lakeTable, lakeName, lakeSync: syncLakeTable, lakeTables, lakeLocal, lakeSnapshots, lakeTableMeta, tableSnapshots, tableMeta, lakeStats, lakeFetch, lakeStop, keepWhole, logs, health,
+                readLog, emptyLog, fileRowsLogged, relisten, setStorageToken, allowStorage: allowStorageHere, lakeTable, lakeName, lakeSync: syncLakeTable, lakeTables, lakeLocal, lakeSnapshots, lakeTableMeta, tableSnapshots, tableMeta, lakeStats, lakeFetch, lakeStop, keepWhole, logs, health,
                 icebergAttach: ({ warehouse }) => iceAttach(warehouse), icebergDetach: ({ name }) => iceDetach(name),
                 deltaAttach: ({ folder }) => deltaAttach(folder), deltaDetach: ({ name }) => deltaDetach(name) };
   return api;

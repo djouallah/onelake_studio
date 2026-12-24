@@ -44,7 +44,8 @@ function createSettings(read) {
   // memory (0 keeps it running for as long as the window is open).
   function engineIdleMs() {
     const min = read('engineIdleMinutes', 5);
-    return Number.isFinite(min) && min >= 0 ? Math.round(min * 60 * 1000) : 5 * 60 * 1000;
+    // Past what a timer holds (24 days) it would fire at once, over and over.
+    return Number.isFinite(min) && min >= 0 ? Math.min(2 ** 31 - 1, Math.round(min * 60 * 1000)) : 5 * 60 * 1000;
   }
 
   return { read, catalogTtlMs, tableTtlMs, keepLimitBytes, diskCacheBytes, keepsDiskCache, maxResultRows, selectTopRows, engineIdleMs };

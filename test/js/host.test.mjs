@@ -242,6 +242,11 @@ test("Publish: a page names a semantic view of a lakehouse, and is told what Fab
   await assert.rejects(createHostMethods({ onelake: {}, engine: {} })["fabric.publishView"]({ workspace: "ws", item: "i", view: "v" }), /not available here/);
 });
 
+test("engineIdleMs: more minutes than a timer holds is the most it holds, not a timer that fires at once", () => {
+  const { createSettings } = require("../../core/settings.js");
+  assert.equal(createSettings((k, d) => (k === "engineIdleMinutes" ? 100_000 : d)).engineIdleMs(), 2 ** 31 - 1);
+});
+
 test("engineIdleMs setting: defaults to 5 minutes, 0 disables, custom values honoured", () => {
   const { createSettings } = require("../../core/settings.js");
   let idleMinutes = undefined;

@@ -24,7 +24,7 @@ const fsp = require('node:fs/promises');
 const crypto = require('node:crypto');
 const { dirname, join } = require('node:path');
 const { createEngineHost } = require('./engine-host');
-const { openClient, lineReader, watchdog } = require('./engine-client');
+const { openClient, lineReader, watchdog, pipeHeld } = require('./engine-client');
 const { createLogFile } = require('../logfile');
 const { createLogKeeper } = require('./enginelog');
 
@@ -228,9 +228,17 @@ async function main({ token, pipe, options, logFile, idleMs = 60_000, logsFile =
   });
 
   // The pipe first: it is what says this is the one server for this key.
-  await new Promise((resolve, reject) => {
+  const listen = () => new Promise((resolve, reject) => {
     server.once('error', reject);
-    server.listen(pipe, resolve);
+    server.listen(pipe, () => { server.off('error', reject); resolve(); });
+  });
+  await listen().catch(async e => {
+    // A server that was killed leaves its socket's file, which nobody answers on and nobody would ever delete. A pipe
+    // on Windows goes with its process. One window at a time starts a server (engine-client.js withLock).
+    if (e.code !== 'EADDRINUSE' || process.platform === 'win32' || await pipeHeld(pipe)) throw e;
+    log('the socket of a server that was killed was still there: taken over');
+    fs.rmSync(pipe, { force: true });
+    await listen();
   }).catch(e => {
     if (e.code !== 'EADDRINUSE') throw e;
     say({ taken: true });

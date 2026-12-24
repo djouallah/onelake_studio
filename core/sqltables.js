@@ -129,7 +129,7 @@ function createSqlTables({ onelake, paths, offlineReason = () => null, tableRead
     if (!ws) return null;
     let dir = ref.dir;
     if (!dir) {
-      const hit = (((await kept.items(ws)) || {}).value || []).find(i => sqlKind(i.kind) === ref.kind && same(displayName(i.name), ref.item));
+      const hit = itemIn(((await kept.items(ws)) || {}).value || [], ref, ws);
       if (!hit) return null;
       dir = hit.name;
     }
@@ -362,7 +362,7 @@ function createSqlTables({ onelake, paths, offlineReason = () => null, tableRead
     return { workspace: ws, item: dir, warehouse: `${ws}/${dir}`, scopes };
   }
 
-  return { resolve, resolveFile, lakehouseOf, nameTables, place, forget: () => namedFrom.clear() };
+  return { resolve, resolveFile, lakehouseOf, nameTables, place, forget() { namedFrom.clear(); wsGuids.clear(); } };
 }
 
 module.exports = { createSqlTables, editDistance, deltaTableOf };

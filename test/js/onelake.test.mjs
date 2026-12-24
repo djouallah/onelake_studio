@@ -602,3 +602,21 @@ test("switching store does not leave tables marked as queued for prefetch", asyn
   await new Promise(r => setTimeout(r, 20));
   for (const t of ["c", "d"]) assert.ok(catalog.calls.includes(`load ${t}`), `${t} was prefetched after the switch`);
 });
+
+test("first rows still being read when another account signs in are kept with the account that asked", async () => {
+  const catalog = fakeCatalog();
+  const first = createStore({ dir: null }), second = createStore({ dir: null });
+  const ol = createOneLake({ catalog, store: first });
+  let release;
+  const held = new Promise(r => { release = r; });
+  let running;
+  const asked = new Promise(r => { running = r; });
+  const read = ol.peek(lh, { schema: "dbo", table: "t" }, async () => { running(); await held; return { fields: [], rows: [{ a: 1 }], numRows: 1 }; });
+  await asked;
+  ol.useStore(second);
+  release();
+  await read;
+  const k = `peek\u0000${LOC}`;
+  assert.deepEqual((await first.peek(k)).rows, [{ a: 1 }]);
+  assert.equal(await second.peek(k), undefined);
+});

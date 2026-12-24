@@ -38,7 +38,8 @@ const { logFileOf } = require('../logfile');
 
 const CONNECT_MS = 5_000;
 const BOOT_MS = 180_000;       // a first boot may be downloading its extensions
-const LOCK_STALE_MS = 200_000;
+const LOCK_STALE_MS = 600_000;  // past anything a living window does under it: a lost token's wait, then a boot
+const STOP_MS = 15_000;
 const TOKEN_LOST_MS = 90_000;  // longer than a server waits with no window left
 const CANCEL_TRIES = 20;
 const HELLO_TRIES = 3;         // a just-started server that dropped a late hello
@@ -138,24 +139,35 @@ const pipeHeld = path => new Promise(resolve => {
   sock.once('error', () => resolve(false));
 });
 
-// One window at a time gets to start the server.
+// Whether the process that wrote a lock is still there. One with no pid in it is from an older version.
+function holderGone(held) {
+  const pid = Number(String(held).split(' ')[0]);
+  if (!pid) return false;
+  try { process.kill(pid, 0); return false; } catch (e) { return e.code !== 'EPERM'; }
+}
+// One window at a time gets to start the server. The lock says whose it is, so a window that went leaves none to wait
+// for, and nobody deletes one that isn't their own.
 async function withLock(file, fn) {
   const deadline = Date.now() + BOOT_MS;
+  const mine = `${process.pid} ${crypto.randomBytes(8).toString('hex')}`;
+  const read = () => fsp.readFile(file, 'utf8').catch(() => null);
   for (;;) {
     try {
-      const h = await fsp.open(file, 'wx');
-      await h.close();
+      await fsp.writeFile(file, mine, { flag: 'wx' });
       break;
     } catch (e) {
       if (e.code !== 'EEXIST') throw e;
-      const st = await fsp.stat(file).catch(() => null);
-      if (st && Date.now() - st.mtimeMs > LOCK_STALE_MS) { await fsp.rm(file, { force: true }).catch(() => {}); continue; }
+      const held = await read(), st = await fsp.stat(file).catch(() => null);
+      if (held != null && st && (holderGone(held) || Date.now() - st.mtimeMs > LOCK_STALE_MS) && await read() === held) {
+        await fsp.rm(file, { force: true }).catch(() => {});
+        continue;
+      }
       if (Date.now() > deadline) throw new Error('another window is still starting the engine');
       await sleep(200);
     }
   }
   try { return await fn(); }
-  finally { await fsp.rm(file, { force: true }).catch(() => {}); }
+  finally { if (await read() === mine) await fsp.rm(file, { force: true }).catch(() => {}); }
 }
 
 // The server's process: detached, so it outlives this window. execPath is the editor's Electron,
@@ -258,9 +270,12 @@ function clean(e) {
 
 async function loadExtension(conn, ext, { bundledExtensions }) {
   const shipped = bundledExtensions && join(bundledExtensions, `${ext}.duckdb_extension`);
+  let why = '';
   if (shipped && fs.existsSync(shipped)) {
-    try { await conn.run(`LOAD ${sqlStr(slash(shipped))};`); return; } catch (_) { /* try the repository */ }
+    try { await conn.run(`LOAD ${sqlStr(slash(shipped))};`); return; } catch (e) { why = e.message; }
   }
+  // A packaged build has every extension it needs, and downloads none: only a checkout with no bundle does.
+  if (bundledExtensions && fs.existsSync(bundledExtensions)) throw new Error(`DuckDB's '${ext}' extension, which this build ships, could not be loaded: ${why || 'it is missing'}`);
   try { await conn.run(`LOAD ${ext};`); }
   catch (_) { await conn.run(`INSTALL ${ext}; LOAD ${ext};`); }
 }
@@ -279,7 +294,8 @@ async function openClient({ uri, token, extensionDir, bundledExtensions, lockdow
   await loadExtension(admin, 'httpfs', { bundledExtensions });
   await loadExtension(admin, 'quack', { bundledExtensions });
   // DuckDB takes its proxy from the environment too, and this is the same machine.
-  await admin.run(`SET http_proxy = '';`).catch(() => {});
+  // GLOBAL: a plain SET of an extension's setting holds for one connection, and each statement has its own.
+  await admin.run(`SET GLOBAL http_proxy = '';`).catch(() => {});
   await admin.run(`CREATE SECRET studio (TYPE quack, TOKEN ${sqlStr(token)}, SCOPE ${sqlStr(uri)});`);
   await admin.run(`ATTACH ${sqlStr(uri)} AS control (TYPE quack, SECRET studio);`);
   if (lockdown) {
@@ -539,26 +555,25 @@ async function joinServer({ key, stateKey = key, lakeKey = stateKey, version = '
 /**
  * Stops this account and install's server if one is running, and starts nothing. A window with only
  * the tree open isn't joined to it, and Sign Out still has to take its token away.
+ * Answers false when one is still there after all.
  * @param {{ key: string, getToken: () => Promise<string|undefined> }} o
  */
 async function stopServer({ key, getToken }) {
   const pipe = pipePath(key);
-  if (!await pipeHeld(pipe)) return;
+  if (!await pipeHeld(pipe)) return true;
   const token = await getToken();
-  if (!token) return;
-  const joined = await connectControl(pipe, token, crypto.randomBytes(6).toString('hex'), CONNECT_MS);
-  if (!joined) return;
-  joined.sock.resume();
+  if (!token) return false;
+  // Told with its hello, not after its answer: one still starting answers only once it is up, and stops at once. Its
+  // end of the pipe closes with its process, so what it held open (the lake) is free by then.
   await new Promise(resolve => {
-    const timer = setTimeout(resolve, 5_000);
-    joined.sock.once('close', () => { clearTimeout(timer); resolve(); });
-    joined.sock.write(`${JSON.stringify({ stop: true })}\n`);
+    const sock = net.connect(pipe);
+    const timer = setTimeout(() => { sock.destroy(); resolve(); }, STOP_MS);
+    sock.on('error', () => {});
+    sock.on('close', () => { clearTimeout(timer); resolve(); });
+    sock.on('connect', () => sock.write(`${JSON.stringify({ token, window: crypto.randomBytes(6).toString('hex') })}\n${JSON.stringify({ stop: true })}\n`));
+    sock.resume();
   });
-  joined.sock.destroy();
-  // Gone, not only told: what it held open (the lake) is free once its process is.
-  const pid = joined.state && joined.state.pid;
-  const alive = () => { try { process.kill(pid, 0); return true; } catch (e) { return e.code === 'EPERM'; } };
-  for (const until = Date.now() + 10_000; pid && alive() && Date.now() < until;) await sleep(100);
+  return !await pipeHeld(pipe);
 }
 
 /**
@@ -783,4 +798,4 @@ function createRemote({ onGone = () => {}, ...cfg }) {
   };
 }
 
-module.exports = { createRemote, stopServer, openClient, loadExtension, pipePath, lineReader, watchdog, LOST, serverHolder, newerVersion, UPDATED };
+module.exports = { createRemote, stopServer, pipeHeld, openClient, loadExtension, pipePath, lineReader, watchdog, LOST, serverHolder, newerVersion, UPDATED };

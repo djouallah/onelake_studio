@@ -14,7 +14,7 @@ import { fileURLToPath } from "node:url";
 
 const require = createRequire(import.meta.url);
 const { createEngineHost, KEEP_MARK } = require("../../core/engine/engine-host.js");
-const { createRemote, stopServer, openClient, pipePath, lineReader, LOST, serverHolder, newerVersion } = require("../../core/engine/engine-client.js");
+const { createRemote, stopServer, pipeHeld, openClient, pipePath, lineReader, LOST, serverHolder, newerVersion } = require("../../core/engine/engine-client.js");
 const { createCatalogFile } = require("../../core/onelake/catalogfile.js");
 const { createLogFile, logFileOf } = require("../../core/logfile.js");
 const { openOldState } = require("../../core/engine/oldstate.js");
@@ -358,6 +358,43 @@ test("stopServer stops a server this window isn't joined to, and starts none", a
   await stopServer({ key, getToken: async () => secret() });
   await sleep(1000);
   assert.equal(await listening(pipe), false, "it went");
+});
+
+const alive = pid => { try { process.kill(pid, 0); return true; } catch (_) { return false; } };
+
+test("a server that was killed is started again, whatever it left behind", async t => {
+  const { open, log } = await setup(t);
+  await open().call("query", ["SELECT 1"]);
+  const pid = Number(/starting: pid (\d+)/.exec(log())[1]);
+  process.kill(pid, "SIGKILL");
+  while (alive(pid)) await sleep(50);
+  const at = Date.now();
+  assert.deepEqual((await open().call("query", ["SELECT 2 AS two"])).rows, [{ two: 2 }]);
+  assert.ok(Date.now() - at < 60_000, "at once, not after waiting for a server that is gone");
+  if (process.platform !== "win32") assert.match(log(), /taken over/, "its socket's file was there");
+});
+
+test("stopServer stops a server that is still starting", async t => {
+  const { open, key, pipe, secret } = await setup(t);
+  const starting = open().call("query", ["SELECT 1"]).then(() => "ran", () => "refused");
+  while (!await pipeHeld(pipe)) await sleep(20);
+  assert.equal(await stopServer({ key, getToken: async () => secret() }), true);
+  assert.equal(await pipeHeld(pipe), false, "gone, not only told");
+  await starting;
+});
+
+test("a start lock left by a window that is gone is taken at once; the one that starts leaves none", async t => {
+  const { open, key } = await setup(t);
+  const { shortHash } = require("../../core/onelake/catalogfile.js");
+  const state = join(key.slice("test-".length), "state"), lock = join(state, `${shortHash(key)}.lock`);
+  const gone = spawn(process.execPath, ["-e", ""]);
+  await new Promise(r => gone.once("exit", r));
+  await mkdir(state, { recursive: true });
+  await writeFile(lock, `${gone.pid} someone`);
+  const at = Date.now();
+  await open().call("query", ["SELECT 1"]);
+  assert.ok(Date.now() - at < 60_000);
+  assert.equal(existsSync(lock), false);
 });
 
 test("a server's words for a lost connection are the ones a window looks for", async t => {

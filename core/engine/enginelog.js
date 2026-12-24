@@ -12,6 +12,7 @@
 
 const EVERY_MS = 2_000;
 const TRIM_EVERY_MS = 60 * 60 * 1000;
+const EMPTY_PAST_FILES = 50_000;     // of DuckDB's log of files opened and read, which the table service has looked at
 const EMPTY_PAST_ROWS = 5_000;       // of DuckDB's log, already moved, kept for SQL over it
 const SQL_MAX = 64 * 1024;           // the catalog's listing can be megabytes of views
 
@@ -112,7 +113,9 @@ function createLogKeeper({ engine, logs, maxBytes, log = () => {}, onFatal = () 
   }
   async function move() {
     const rows = await engine.readLog(last);
-    if (!rows.length) return;
+    // A statement over many files logs a row for each read of one, and few of its own.
+    const files = engine.fileRowsLogged ? engine.fileRowsLogged() : 0;
+    if (!rows.length && files <= EMPTY_PAST_FILES) return;
     // Rows count as moved only once the log file has them: one that was busy gets them again next turn.
     // A file that stays unwritable is not waited on for ever: after a few turns the rows are let go, or DuckDB's
     // own log, which is emptied only as rows move, would grow for as long as the server lives.
@@ -123,7 +126,7 @@ function createLogKeeper({ engine, logs, maxBytes, log = () => {}, onFatal = () 
       if (++refused <= KEEP_TRYING) ({ last, moved, asked } = was);
       throw e;
     }
-    if (moved > EMPTY_PAST_ROWS) {
+    if (moved > EMPTY_PAST_ROWS || files > EMPTY_PAST_FILES) {
       // What was logged while the rows above were being kept, read just before the log is emptied:
       // emptying takes everything, and a statement in neither read would never be in the log.
       const late = take(await engine.readLog(last));
