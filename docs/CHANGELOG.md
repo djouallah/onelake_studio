@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.3.5
 
 ### Fixed
 
@@ -48,7 +48,6 @@
   allow it.
 - Each table already on this machine is made again from its metadata the first time it is read online. Files already
   downloaded are kept.
-
 - **dax-sql updated to `0.5.0` from npm:**
   - Tied values rank as in Power BI: the one brand that sold on a day could rank 2, its total rounded differently
     from itself.
