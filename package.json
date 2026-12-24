@@ -909,7 +909,7 @@
     "playwright-core": "^1.65.2"
   },
   "dependencies": {
-    "@azure/msal-node": "7.2.4",
+    "@azure/msal-node": "7.2.5",
     "@duckdb/node-api": "2.0.1-r.1"
   }
 }
