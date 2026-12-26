@@ -910,6 +910,6 @@
   },
   "dependencies": {
     "@azure/msal-node": "7.2.5",
-    "@duckdb/node-api": "2.0.1-r.1"
+    "@duckdb/node-api": "2.0.1-r.2"
   }
 }
